@@ -125,6 +125,7 @@ pub enum T {
     KontoGewechselt,
     KontoEntfernt,
     KontoHinweis,
+    KontoZweitesFrei,
     TrayKonto,
 }
 
@@ -211,6 +212,10 @@ Notausschalter: linke Strg + linke Alt + Backspace beendet tippkraft sofort.",
         KontoGewechselt => ("Switched to {0} ({1} snippets)", "Gewechselt zu {0} ({1} Bausteine)"),
         KontoEntfernt => ("Removed {0} from this computer. To free its device slot, disconnect the device in the web app.", "{0} von diesem Rechner entfernt. Um den Geräteplatz freizugeben, trenne das Gerät im Webtool."),
         KontoHinweis => ("Add another account: tippkraft connect (log in to the other account in the browser first)", "Weiteres Konto: tippkraft connect (vorher im Browser beim anderen Konto anmelden)"),
+        KontoZweitesFrei => (
+            "Only one free account per computer. To use another account here as well, one of them needs Pro or a company account.",
+            "Pro Rechner geht nur ein kostenloses Konto. Für ein weiteres Konto hier braucht eines davon Pro oder ein Firmenkonto."
+        ),
         TrayBeenden => ("Quit", "Beenden"),
         BrowserOeffnet => ("Opening your browser. If it does not open, visit:", "Browser öffnet sich. Falls nicht, diese Adresse öffnen:"),
         VerbundenMit => ("Connected to {0}, {1} snippets", "Verbunden mit {0}, {1} Bausteine"),

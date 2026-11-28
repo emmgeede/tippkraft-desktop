@@ -1,6 +1,7 @@
 {
   "version": 2,
   "sprache": "en",
+  "kostenlos": false,
   "bausteine": [
     {
       "kuerzel": ";sig",
