@@ -134,7 +134,7 @@ fn kostenlos_aus(json: &str) -> Option<bool> {
 
 /// Gibt einen Token beim Server zurück (Geräteplatz frei). Fehler egal: schlimmstenfalls bleibt das Gerät im Webtool stehen.
 fn token_zurueckgeben(z: &Zugang) {
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).http_status_as_error(false).build().into();
+    let agent: ureq::Agent = ureq::Agent::config_builder().user_agent(USER_AGENT).timeout_global(Some(Duration::from_secs(15))).http_status_as_error(false).build().into();
     let _ = agent.delete(format!("{}/api/sync/token", z.server)).header("authorization", &format!("Bearer {}", z.token)).call();
 }
 
@@ -231,7 +231,7 @@ enum Fehler {
 }
 
 fn anfrage(z: &Zugang, pfad: &str, body_timeout: Option<Duration>) -> Result<ureq::http::Response<ureq::Body>, Fehler> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = ureq::Agent::config_builder().user_agent(USER_AGENT)
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_recv_response(Some(Duration::from_secs(15)))
         .timeout_recv_body(body_timeout)
@@ -261,6 +261,9 @@ pub fn zugang_speichern(pfade: &Pfade, z: &Zugang) -> Result<usize, String> {
 }
 
 // ---------- Gerät per Browser verbinden (F12): Rückruf an 127.0.0.1 mit PKCE (RFC 8252/7636) ----------
+
+/// #223: Server erkennt daran die Desktop-Version (Hinweis bei Platzhaltern, die ältere Apps nicht kennen)
+const USER_AGENT: &str = concat!("tippkraft-desktop/", env!("CARGO_PKG_VERSION"));
 
 pub const STANDARD_SERVER: &str = "https://tippkraft.com";
 const VERBINDEN_TIMEOUT: Duration = Duration::from_secs(300);
@@ -370,7 +373,7 @@ fn code_einloesen(server: &str, code: &str, verifier: &str) -> Result<(String, S
         #[serde(default)]
         kostenlos: Option<bool>,
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).http_status_as_error(false).build().into();
+    let agent: ureq::Agent = ureq::Agent::config_builder().user_agent(USER_AGENT).timeout_global(Some(Duration::from_secs(30))).http_status_as_error(false).build().into();
     let mut res = agent
         .post(format!("{server}/api/sync/token"))
         .header("content-type", "application/json")

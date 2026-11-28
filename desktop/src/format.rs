@@ -1,5 +1,6 @@
 //! Formatvertrag Server → Desktop, siehe shared/FORMAT.md
 
+use crate::rechnen::{berechnen, text_anpassen, zahl_formatieren, zahl_lesen};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -185,11 +186,8 @@ pub fn gueltig(a: &Abfrage, wert: &str) -> bool {
         return !a.pflicht;
     }
     match a.pruefung.as_deref() {
-        Some("number") => {
-            let z = w.strip_prefix('-').unwrap_or(w);
-            let (ganz, rest) = z.split_once([',', '.']).unwrap_or((z, "0"));
-            [ganz, rest].iter().all(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()))
-        }
+        // die Sprache entscheidet nur den Wert, nicht ob es eine Zahl ist
+        Some("number") => crate::rechnen::zahl_lesen(w, true).is_some(),
         Some("email") => w.split_once('@').is_some_and(|(l, d)| !l.is_empty() && !w.contains(char::is_whitespace) && !d.contains('@') && d.split('.').count() > 1 && d.split('.').all(|t| !t.is_empty())),
         _ => true,
     }
@@ -222,14 +220,53 @@ fn stuecke(inhalt: &str) -> Vec<Stueck<'_>> {
     out
 }
 
+/// "$Name=Wert" setzt eine Variable, "$Name|upper" nicht
+fn zuweisung(v: &str) -> Option<(&str, &str)> {
+    let (n, w) = v.split_once('=')?;
+    (!n.contains('|')).then_some((n, w))
+}
+
+/// #223: Namen, die der Baustein selbst setzt ({{#set X}}, {{$X=…}}); die fragt das Popup nicht ab
+fn gesetzte_namen(inhalt: &str) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for s in stuecke(inhalt) {
+        let Stueck::Klammer(k) = s else { continue };
+        if let Some(n) = k.strip_prefix("#set ") {
+            out.insert(n.trim().to_string());
+        }
+        if let Some((n, _)) = k.strip_prefix('$').and_then(zuweisung) {
+            out.insert(n.to_string());
+        }
+    }
+    out
+}
+
 /// Abfragen in Reihenfolge des ersten Vorkommens, jeder Name einmal
 pub fn abfragen(inhalt: &str) -> Vec<Abfrage> {
     let mut out: Vec<Abfrage> = vec![];
     // F55: offene Blöcke, bei {{#choice}} der Index der Abfrage, die die Möglichkeiten sammelt
     let mut bloecke: Vec<Option<usize>> = vec![];
+    let gesetzt = gesetzte_namen(inhalt);
+    // #223: $Var in {{=calc:…}} (Zahl, Pflicht) und in {{$Var|…}} werden abgefragt, außer der Baustein setzt sie selbst
+    let frage = |out: &mut Vec<Abfrage>, name: &str, zahl: bool| {
+        if gesetzt.contains(name) {
+            return;
+        }
+        match out.iter_mut().find(|a| a.name == name) {
+            None => out.push(Abfrage { name: name.into(), optionen: None, pflicht: zahl, pruefung: zahl.then(|| "number".into()) }),
+            Some(a) if zahl && a.pruefung.is_none() && a.optionen.is_none() => a.pruefung = Some("number".into()),
+            _ => {}
+        }
+    };
     for s in stuecke(inhalt) {
         let Stueck::Klammer(k) = s else { continue };
-        if let Some(name) = k.strip_prefix("#choice ") {
+        if let Some(f) = k.strip_prefix("=calc:") {
+            for n in crate::rechnen::variablen(f.split('|').next().unwrap_or_default()) {
+                frage(&mut out, &n, true);
+            }
+        } else if let Some(v) = k.strip_prefix('$').filter(|v| v.contains('|') && zuweisung(v).is_none()) {
+            frage(&mut out, v.split('|').next().unwrap_or_default(), false);
+        } else if let Some(name) = k.strip_prefix("#choice ") {
             let name = name.trim();
             let neu = !out.iter().any(|a| a.name == name);
             if neu {
@@ -267,7 +304,7 @@ pub struct Automatisch {
     pub jetzt: String,
     #[serde(default)]
     pub de: bool,
-    /// nur gelesen, wenn der Inhalt {{=clipboard}} enthält
+    /// nur gelesen, wenn der Inhalt {{=clipboard}} oder {{=clipboard|…}} enthält
     pub zwischenablage: Option<String>,
     /// F42: Variablen aus früheren Bausteinen, nur im Speicher
     #[serde(default)]
@@ -357,10 +394,11 @@ pub fn auswerten(inhalt: &str, werte: &std::collections::HashMap<String, String>
     let mut stapel: Vec<Rahmen> = vec![];
     let mut aktiv = true;
     let mut zufall = auto.zufall;
+    let gesetzt = gesetzte_namen(inhalt);
     for s in stuecke(inhalt) {
         match s {
             Stueck::Klammer(k) if k.starts_with("#if ") => {
-                let b = bedingung(&k[4..], &vars);
+                let b = bedingung(&k[4..], &vars, auto.de);
                 stapel.push(Rahmen::Wenn { davor: aktiv, erfuellt: b });
                 aktiv &= b;
             }
@@ -399,7 +437,7 @@ pub fn auswerten(inhalt: &str, werte: &std::collections::HashMap<String, String>
             },
             _ if !aktiv => {}
             Stueck::Text(t) => text.push_str(t),
-            Stueck::Klammer(k) => text.push_str(&klammer(k, &mut vars, &mut sichtbar, auto, &mut zufall)),
+            Stueck::Klammer(k) => text.push_str(&klammer(k, &mut vars, &mut sichtbar, auto, &mut zufall, &gesetzt)),
         }
     }
     Auswertung { text, variablen: vars, sichtbar }
@@ -412,17 +450,17 @@ enum Rahmen {
     Setzen { davor: bool, name: String, start: usize },
 }
 
-fn bedingung(b: &str, vars: &std::collections::HashMap<String, String>) -> bool {
+fn bedingung(b: &str, vars: &std::collections::HashMap<String, String>, de: bool) -> bool {
     // F60: Teile mit || oder && verknüpft (der Server lässt nur eins von beiden zu).
     // In formatierten Bausteinen stehen < > & als Entities, auch in den maskierten Werten.
-    entities(b).split("||").any(|oder| oder.split("&&").all(|und| vergleich(und.trim(), vars)))
+    entities(b).split("||").any(|oder| oder.split("&&").all(|und| vergleich(und.trim(), vars, de)))
 }
 
 fn entities(s: &str) -> String {
     s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
 }
 
-fn vergleich(b: &str, vars: &std::collections::HashMap<String, String>) -> bool {
+fn vergleich(b: &str, vars: &std::collections::HashMap<String, String>, de: bool) -> bool {
     // F57: {{#if Name}}, {{#if !Name}}, {{#if Name OP Wert}} mit OP = != >= <= !~ = > < ~, Wert fest oder $Variable
     let wert = |n: &str| vars.get(n.trim().trim_start_matches('$').trim()).map(|w| entities(w.trim())).unwrap_or_default();
     let Some(i) = b.find(['=', '!', '<', '>', '~']) else { return !wert(b).is_empty() };
@@ -434,7 +472,7 @@ fn vergleich(b: &str, vars: &std::collections::HashMap<String, String>) -> bool 
     let rechts = rest[op.len()..].trim();
     let (l, r) = (wert(links), if rechts.starts_with('$') { wert(rechts) } else { rechts.to_string() });
     let (lk, rk) = (l.to_lowercase(), r.to_lowercase());
-    let zahlen = zahl(&l).zip(zahl(&r));
+    let zahlen = zahl_lesen(&l, de).zip(zahl_lesen(&r, de));
     match op {
         "!=" => zahlen.map_or(lk != rk, |(a, b)| a != b),
         "=" => zahlen.map_or(lk == rk, |(a, b)| a == b),
@@ -450,13 +488,6 @@ fn vergleich(b: &str, vars: &std::collections::HashMap<String, String>) -> bool 
     }
 }
 
-/// "12,50", "1.234,5", "1234.5", " 7 " als Zahl
-fn zahl(s: &str) -> Option<f64> {
-    let s = s.trim().replace(' ', "");
-    let s = if s.contains(',') { s.replace('.', "").replace(',', ".") } else { s };
-    s.parse::<f64>().ok().filter(|z| z.is_finite())
-}
-
 /// splitmix64: genügt für die Wahl einer Formulierung
 fn zufallszahl(z: &mut u64) -> u64 {
     *z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -466,30 +497,49 @@ fn zufallszahl(z: &mut u64) -> u64 {
     x ^ (x >> 31)
 }
 
-fn klammer(k: &str, vars: &mut std::collections::HashMap<String, String>, sichtbar: &mut Vec<String>, auto: &Automatisch, zufall: &mut u64) -> String {
+fn klammer(k: &str, vars: &mut std::collections::HashMap<String, String>, sichtbar: &mut Vec<String>, auto: &Automatisch, zufall: &mut u64, gesetzt: &std::collections::HashSet<String>) -> String {
     let maskiert = |w: &str| w.replace("[[", "[[[[");
+    let mut zeigen = |n: &str| {
+        if !gesetzt.contains(n) && !sichtbar.iter().any(|s| s == n) {
+            sichtbar.push(n.to_string());
+        }
+    };
     if let Some(d) = k.strip_prefix("=date").or_else(|| k.strip_prefix("=datum"))
         && let Some(t) = datum(d, auto)
     {
         return t;
     }
-    match k {
-        "=clipboard" => return auto.zwischenablage.as_deref().map(maskiert).unwrap_or_default(),
-        "=cursor" => return CURSOR.to_string(),
-        _ => {}
+    if let Some(st) = k.strip_prefix("=clipboard").filter(|r| r.is_empty() || r.starts_with('|')) {
+        let st: Vec<&str> = st.split('|').skip(1).collect();
+        return maskiert(&text_anpassen(auto.zwischenablage.as_deref().unwrap_or_default(), &st));
+    }
+    if k == "=cursor" {
+        return CURSOR.to_string();
+    }
+    if let Some(f) = k.strip_prefix("=calc:") {
+        // #223: alles Ungültige (auch Division durch 0) fügt nichts ein
+        let mut st = f.split('|');
+        let formel = st.next().unwrap_or_default();
+        let st: Vec<&str> = st.collect();
+        crate::rechnen::variablen(formel).iter().for_each(|n| zeigen(n));
+        return berechnen(formel, &|n: &str| vars.get(n).cloned(), auto.de).map(|n| zahl_formatieren(n, &st, auto.de)).unwrap_or_default();
     }
     if let Some(o) = k.strip_prefix("=random:") {
         let o: Vec<&str> = o.split('|').collect();
         return o[(zufallszahl(zufall) % o.len() as u64) as usize].to_string();
     }
     if let Some(v) = k.strip_prefix('$') {
-        return match v.split_once('=') {
-            Some((n, w)) => {
-                vars.insert(n.to_string(), w.to_string());
-                String::new()
-            }
-            None => vars.get(v).map(|w| maskiert(w)).unwrap_or_default(),
-        };
+        if let Some((n, w)) = zuweisung(v) {
+            vars.insert(n.to_string(), w.to_string());
+            return String::new();
+        }
+        let mut st = v.split('|');
+        let name = st.next().unwrap_or_default();
+        let st: Vec<&str> = st.collect();
+        if !st.is_empty() {
+            zeigen(name);
+        }
+        return vars.get(name).map(|w| maskiert(&text_anpassen(w, &st))).unwrap_or_default();
     }
     if let Some(rest) = k.strip_prefix('?') {
         let (name, ..) = feld(rest);
@@ -672,7 +722,7 @@ mod tests {
     #[test]
     fn vergleiche_f57() {
         let auto = auto_f42();
-        let v = |p: &[(&str, &str)], b: &str| bedingung(b, &w(p));
+        let v = |p: &[(&str, &str)], b: &str| bedingung(b, &w(p), true);
         // Zahlen werden als Zahlen verglichen, auch mit Komma
         assert!(v(&[("Preis", "9")], "Preis<10"));
         assert!(!v(&[("Preis", "9")], "Preis>10"));
@@ -774,6 +824,27 @@ mod tests {
         assert!(gueltig(&a[2], "a@b.de") && !gueltig(&a[2], "a@b") && !gueltig(&a[2], ""));
         assert!(!gueltig(&a[0], " ") && gueltig(&a[0], "x"));
         assert_eq!(einsetzen("{{?Name*}}/{{?Betrag:number}}", &w(&[("Name", "A"), ("Betrag", "3")]), &auto_f42()), "A/3");
+    }
+
+    // ---------- #223 ----------
+
+    #[test]
+    fn platzhalter_aus_gemeinsamen_faellen_ac4() {
+        let f: serde_json::Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../shared/rechnen-faelle.json"))).unwrap();
+        for c in f["platzhalter"].as_array().unwrap() {
+            let werte = c["werte"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string())).collect();
+            let auto = Automatisch { de: c["sprache"] == "de", zwischenablage: c["zwischenablage"].as_str().map(String::from), ..Default::default() };
+            assert_eq!(einsetzen(c["inhalt"].as_str().unwrap(), &werte, &auto), c["erwartet"].as_str().unwrap(), "{c}");
+        }
+    }
+
+    #[test]
+    fn popup_fragt_variablen_in_berechnungen_als_zahl_ac2() {
+        let inhalt = "{{?Menge}} {{=calc:$Menge*$Preis*1,19|2}} {{$Name|trim|title}} {{#set X}}1{{#end}}{{=calc:$X*2}} {{$Y=3}}{{$Y|upper}}";
+        let a = abfragen(inhalt);
+        assert_eq!(a.iter().map(|a| (a.name.as_str(), a.pflicht, a.pruefung.as_deref())).collect::<Vec<_>>(), [("Menge", false, Some("number")), ("Preis", true, Some("number")), ("Name", false, None)]);
+        assert_eq!(auswerten(inhalt, &w(&[]), &auto_f42()).sichtbar, ["Menge", "Preis", "Name"]);
+        assert!(!gueltig(&a[1], "abc") && gueltig(&a[1], "1.234,5"));
     }
 
     // ---------- F55 ----------

@@ -131,7 +131,7 @@ impl Engine {
 
     /// Automatische Werte für diesen Inhalt. Die Zwischenablage wird nur gelesen, wenn sie gebraucht wird.
     pub fn automatisch(&self, inhalt: &str) -> Automatisch {
-        let zwischenablage = inhalt.contains("{{=clipboard}}").then(|| self.feste_zwischenablage.clone().unwrap_or_else(zwischenablage_lesen));
+        let zwischenablage = (inhalt.contains("{{=clipboard}}") || inhalt.contains("{{=clipboard|")).then(|| self.feste_zwischenablage.clone().unwrap_or_else(zwischenablage_lesen));
         let jetzt = self.festes_jetzt.clone().unwrap_or_else(|| chrono::Local::now().naive_local().format("%Y-%m-%dT%H:%M").to_string());
         let zufall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or_default();
         Automatisch { datum: self.datum(), jetzt, de: crate::i18n::aktuell() == crate::i18n::Sprache::De, zwischenablage, variablen: self.variablen.0.clone(), zufall }

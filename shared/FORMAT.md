@@ -62,7 +62,7 @@ Formatversion bleibt 2. Ältere Desktops tippen diese Makros als Text.
 
 - `{{#if Name OP Wert}}` mit OP `=`, `!=`, `~` (enthält), `!~` (enthält nicht), `>`, `<`, `>=`, `<=`. `{{#if Name}}` = ausgefüllt, `{{#if !Name}}` = leer. `Name` darf mit `$` beginnen.
 - `Wert` ist fest oder `$Variable` (Wert der Variable bzw. Abfrage/Auswahl). Groß-/Kleinschreibung egal.
-- Sind beide Seiten Zahlen (`12,50`, `1.234,5`, `12.5`), wird als Zahl verglichen, auch bei `=`/`!=`. `>`/`<`/`>=`/`<=` sind bei Text immer falsch.
+- Sind beide Seiten Zahlen (`12,50`, `1.234,5`, `12.5`, gelesen wie bei #223), wird als Zahl verglichen, auch bei `=`/`!=`. `>`/`<`/`>=`/`<=` sind bei Text immer falsch.
 - Namen von Variablen, Abfragen und Auswahlen enthalten kein `<`, `>`, `~` (Server lehnt ab).
 - Eine Abfrage nur für die Bedingung: `{{#set Name}}{{?Name:a|b}}{{#end}}` fragt, fügt aber nichts ein.
 - Desktop ab 0.1.20. Ältere werten neue Vergleiche als „nicht ausgefüllt“ und nehmen den Sonst-Zweig.
@@ -72,3 +72,22 @@ Formatversion bleibt 2. Ältere Desktops tippen diese Makros als Text.
 - `{{#if A && B}}`, `{{#if A || B=x}}`: Teile wie bei F57, höchstens 5, verknüpft entweder mit `&&` oder mit `||`. Gemischt lehnt der Server ab. Desktop ab 0.1.21, ältere nehmen den Sonst-Zweig.
 - In formatierten Bausteinen (`html`) stehen `<`, `>`, `&`, `"` im Bedingungskopf als Entities. Der Desktop dekodiert Kopf und Werte vor dem Vergleich.
 - Bausteine in Skript-Schreibweise (`#if`-Zeilen, `%Name`) übersetzt der Server vor dem Speichern in die Klammer-Schreibweise. Der Snapshot enthält nur `inhalt`, das Format ändert sich dadurch nicht. Übersetzte `#else if`-Ketten können tiefer verschachtelt sein als 5 Ebenen.
+
+## Berechnung und Text anpassen (#223)
+
+| Speichern | Skript | Bedeutung |
+|---|---|---|
+| `{{$Name\|trim\|title}}` | `{%Name \| trim \| title}` | Variable/Abfrage, angepasst |
+| `{{=clipboard\|upper}}` | `{clipboard \| upper}` | Zwischenablage, angepasst |
+| `{{=calc:$Menge*$Preis*1,19\|2}}` | `{calc %Menge * %Preis * 1,19 \| 2}` | Berechnung, 2 Nachkommastellen |
+| `{{=calc:…\|auto\|thousands}}` | `{calc … \| auto \| thousands}` | volle Genauigkeit, Tausendertrenner |
+
+- Stufen hinten mit `|`, verkettbar, wirken in Reihenfolge. Unbekannte Stufen werden übergangen.
+- **Textstufen:** `trim` (Leerzeichen am Rand), `upper`, `lower`, `capitalize` (erster Buchstabe groß), `title` (jeder Buchstabe am Anfang oder nach Leerzeichen/Bindestrich groß, keine Ausnahmen). Für `{{$Name|…}}` und `{{=clipboard|…}}`.
+- **Berechnungsstufen:** `0`–`6` Nachkommastellen (Standard `2`), `auto` (bis 15 gültige Stellen, höchstens 10 Nachkommastellen, ohne Nullen am Ende), `thousands`. Kaufmännisch gerundet (`1.005` → `1,01`). Dezimal- und Tausenderzeichen nach `sprache` (DE `,`/`.`, EN `.`/`,`).
+- **Formel:** `+ - * / ( )`, unäres Minus, Zahlen mit `,` oder `.` als Dezimalzeichen, keine Tausendertrenner. `$Name` liest Variable oder Abfrage (Name aus Buchstaben, Ziffern, `_`). Kein `|` in der Formel.
+- **Zahlen aus Eingaben** (`$Name` in der Formel, Vergleiche `<`/`>` aus F57, Prüfung `:number`): Kommen beide Trenner vor, ist der letzte das Dezimalzeichen. Kommt ein Trenner mehrfach vor, ist er Tausendertrenner. Steht ein Trenner einmal und dahinter genau 3 Ziffern, entscheidet `sprache` (DE `1.234` = 1234, EN `1,234` = 1234). Sonst ist `,` oder `.` das Dezimalzeichen.
+- Ist etwas ungültig (Text statt Zahl, fehlender Wert, Division durch 0, Syntaxfehler), fügt die Berechnung nichts ein.
+- **Popup:** `$Var` in `{{=calc:…}}` wird als Pflichtfeld mit Prüfung „Zahl“ abgefragt, `$Var` in `{{$Var|…}}` als Textfeld, jeweils nur, wenn der Baustein den Namen nicht selbst setzt (`{{#set Var}}`, `{{$Var=…}}`). Gibt es schon `{{?Var}}` ohne Prüfung, wird es für eine Berechnung als Zahl geprüft.
+- Testfälle für beide Auswertungen: `shared/rechnen-faelle.json` (Desktop `src/rechnen.rs`, Browser/Web `shared/rechnen.ts`).
+- Ältere Desktop-Versionen lassen `{{=calc:…}}` stehen und lesen `{{$Name|…}}` als unbekannte Variable (leer).
