@@ -9,6 +9,7 @@ pub mod gnome;
 pub mod kde;
 pub mod niri;
 pub mod popup;
+pub mod rechnen;
 pub mod steuerung;
 pub mod sway;
 pub mod sync;
