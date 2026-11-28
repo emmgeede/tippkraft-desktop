@@ -40,6 +40,9 @@ pub struct Zugang {
     /// #196: E-Mail des Kontos (ältere Server liefern sie nicht)
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub email: String,
+    /// Konto im kostenlosen Tarif (vom Server; ältere Server liefern es nicht)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kostenlos: Option<bool>,
 }
 
 impl std::fmt::Debug for Zugang {
@@ -86,6 +89,14 @@ pub fn konto_merken(pfade: &Pfade, z: &Zugang) -> Result<(), String> {
     konten_schreiben(pfade, &k)
 }
 
+/// Bekanntes Konto in der Liste aktualisieren (nicht neu aufnehmen)
+fn konto_aktualisieren(pfade: &Pfade, z: &Zugang) -> Result<(), String> {
+    let mut k = konten_laden(pfade);
+    let Some(x) = k.iter_mut().find(|x| x.gleich(z)) else { return Ok(()) };
+    *x = z.clone();
+    konten_schreiben(pfade, &k)
+}
+
 /// Index des aktiven Kontos in `konten`
 pub fn aktiv_index(pfade: &Pfade, konten: &[Zugang]) -> Option<usize> {
     let a = Zugang::laden(&pfade.zugang)?;
@@ -104,7 +115,27 @@ pub fn konto_finden(konten: &[Zugang], wahl: &str) -> Option<usize> {
 /// Wechsel: holt erst den Stand des Kontos (prüft so den Token), schreibt dann Zugang und Stand.
 /// Schlägt das fehl, bleibt das bisherige Konto aktiv (AC-5). Der Dienst lädt den Stand selbst nach.
 pub fn konto_wechseln(pfade: &Pfade, z: &Zugang) -> Result<usize, String> {
+    if zweites_kostenloses(&konten_laden(pfade), z) {
+        return Err(tr(T::KontoZweitesFrei).into());
+    }
     zugang_speichern(pfade, z)
+}
+
+/// Höchstens ein kostenloses Konto pro Rechner: `z` ist kostenlos und ein anderes gespeichertes Konto auch.
+/// Unbekannter Tarif (ältere Server) zählt nicht als kostenlos.
+pub fn zweites_kostenloses(konten: &[Zugang], z: &Zugang) -> bool {
+    z.kostenlos == Some(true) && konten.iter().any(|k| !k.gleich(z) && k.kostenlos == Some(true))
+}
+
+/// Tarif-Hinweis aus einem Stand (`"kostenlos": true|false`), fehlt bei älteren Servern
+fn kostenlos_aus(json: &str) -> Option<bool> {
+    serde_json::from_str::<serde_json::Value>(json).ok()?.get("kostenlos")?.as_bool()
+}
+
+/// Gibt einen Token beim Server zurück (Geräteplatz frei). Fehler egal: schlimmstenfalls bleibt das Gerät im Webtool stehen.
+fn token_zurueckgeben(z: &Zugang) {
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).http_status_as_error(false).build().into();
+    let _ = agent.delete(format!("{}/api/sync/token", z.server)).header("authorization", &format!("Bearer {}", z.token)).call();
 }
 
 /// Entfernt ein nicht aktives Konto lokal (AC-6)
@@ -222,7 +253,9 @@ pub fn zugang_speichern(pfade: &Pfade, z: &Zugang) -> Result<usize, String> {
     })?;
     let json = res.body_mut().read_to_string().map_err(|e| e.to_string())?;
     let stand = format::parse(&json)?;
+    let z = &Zugang { kostenlos: kostenlos_aus(&json).or(z.kostenlos), ..z.clone() };
     privat_schreiben(&pfade.zugang, serde_json::to_string_pretty(z).unwrap().as_bytes()).map_err(|e| e.to_string())?;
+    let _ = konto_aktualisieren(pfade, z);
     privat_schreiben(&pfade.stand, json.as_bytes()).map_err(|e| e.to_string())?;
     Ok(stand.bausteine.len())
 }
@@ -328,12 +361,14 @@ fn antworten(mut s: &std::net::TcpStream, status: &str, text: &str) {
     let _ = s.write_all(format!("HTTP/1.1 {status}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{html}", html.len()).as_bytes());
 }
 
-fn code_einloesen(server: &str, code: &str, verifier: &str) -> Result<(String, String), String> {
+fn code_einloesen(server: &str, code: &str, verifier: &str) -> Result<(String, String, Option<bool>), String> {
     #[derive(Deserialize)]
     struct Antwort {
         token: String,
         #[serde(default)]
         email: String,
+        #[serde(default)]
+        kostenlos: Option<bool>,
     }
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).http_status_as_error(false).build().into();
     let mut res = agent
@@ -346,7 +381,7 @@ fn code_einloesen(server: &str, code: &str, verifier: &str) -> Result<(String, S
         let msg = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v["error"].as_str().map(String::from));
         return Err(msg.unwrap_or_else(|| format!("Server antwortet {}", res.status())));
     }
-    serde_json::from_str::<Antwort>(&text).map(|a| (a.token, a.email)).map_err(|e| e.to_string())
+    serde_json::from_str::<Antwort>(&text).map(|a| (a.token, a.email, a.kostenlos)).map_err(|e| e.to_string())
 }
 
 /// `tippkraft verbinden`: Browser öffnen, auf den Rückruf warten, Code gegen Token tauschen, speichern.
@@ -381,8 +416,13 @@ pub fn verbinden(pfade: &Pfade, server: Option<&str>, browser: &str) -> Result<(
                 return Err(tr(T::VerbindenAbgebrochen).into());
             }
             Rueckruf::Code(code) => {
-                let ergebnis = code_einloesen(&server, &code, &verifier).and_then(|(token, email)| {
-                    let z = Zugang { server: server.clone(), token, email };
+                let ergebnis = code_einloesen(&server, &code, &verifier).and_then(|(token, email, kostenlos)| {
+                    let z = Zugang { server: server.clone(), token, email, kostenlos };
+                    // Höchstens ein kostenloses Konto pro Rechner: Token gleich zurückgeben, bisheriges Konto bleibt aktiv
+                    if zweites_kostenloses(&konten_laden(pfade), &z) {
+                        token_zurueckgeben(&z);
+                        return Err(tr(T::KontoZweitesFrei).into());
+                    }
                     // #196 AC-1: das bisherige Konto bleibt in der Liste, das neue kommt dazu
                     let _ = konto_merken(pfade, &Zugang::laden(&pfade.zugang).unwrap_or_else(|| z.clone()));
                     let n = zugang_speichern(pfade, &z)?;
@@ -409,7 +449,7 @@ pub enum Meldung {
 pub fn schleife(pfade: &Pfade, mut melden: impl FnMut(Meldung)) {
     let mut backoff = 1;
     loop {
-        let Some(z) = Zugang::laden(&pfade.zugang) else {
+        let Some(mut z) = Zugang::laden(&pfade.zugang) else {
             melden(Meldung::Verbindung(Verbindung::NichtAngemeldet));
             std::thread::sleep(Duration::from_secs(5));
             continue;
@@ -446,6 +486,13 @@ pub fn schleife(pfade: &Pfade, mut melden: impl FnMut(Meldung)) {
                     }
                     match format::parse(&data) {
                         Ok(stand) => {
+                            // Tarif geändert (z. B. Pro gebucht oder ausgelaufen): im Zugang und in der Kontenliste nachziehen
+                            if let Some(k) = kostenlos_aus(&data).filter(|k| z.kostenlos != Some(*k)) {
+                                let neu = Zugang { kostenlos: Some(k), ..z.clone() };
+                                let _ = privat_schreiben(&pfade.zugang, serde_json::to_string_pretty(&neu).unwrap().as_bytes());
+                                let _ = konto_aktualisieren(pfade, &neu);
+                                z.kostenlos = Some(k);
+                            }
                             if let Err(e) = privat_schreiben(&pfade.stand, data.as_bytes()) {
                                 eprintln!("tippkraft: Stand nicht speicherbar: {e}");
                             }
@@ -555,7 +602,7 @@ mod tests {
 
     #[test]
     fn zugang_debug_zeigt_keinen_token() {
-        let z = Zugang { server: "https://x".into(), token: "tk_geheim".into(), email: String::new() };
+        let z = Zugang { server: "https://x".into(), token: "tk_geheim".into(), email: String::new(), kostenlos: None };
         assert!(!format!("{z:?}").contains("geheim"));
     }
 
@@ -565,7 +612,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tippkraft-konten-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let pfade = Pfade { zugang: dir.join("zugang.json"), konten: dir.join("konten.json"), stand: dir.join("stand.json"), socket: dir.join("s") };
-        let z = |t: &str, e: &str| Zugang { server: "https://tippkraft.com".into(), token: t.into(), email: e.into() };
+        let z = |t: &str, e: &str| Zugang { server: "https://tippkraft.com".into(), token: t.into(), email: e.into(), kostenlos: None };
         assert!(konten_laden(&pfade).is_empty());
         // AC-7: nur zugang.json (alte Version, ohne E-Mail) → ein Konto, aktiv
         privat_schreiben(&pfade.zugang, br#"{"server":"https://tippkraft.com","token":"tk_a"}"#).unwrap();
@@ -594,4 +641,22 @@ mod tests {
         assert!(!format!("{:?}", z("tk_geheim", "x@y.z")).contains("tk_geheim"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn hoechstens_ein_kostenloses_konto() {
+        let z = |t: &str, e: &str, k: Option<bool>| Zugang { server: "https://x".into(), token: t.into(), email: e.into(), kostenlos: k };
+        let free_a = z("a", "a@x", Some(true));
+        let firma = z("b", "b@x", Some(false));
+        let alt = z("c", "", None);
+        let free_d = z("d", "d@x", Some(true));
+        // kostenlos + Firma: erlaubt; zweites kostenloses: nicht; unbekannter Tarif zählt nicht
+        assert!(!zweites_kostenloses(&[firma.clone(), alt.clone()], &free_a));
+        assert!(zweites_kostenloses(&[free_a.clone(), firma.clone()], &free_d));
+        assert!(!zweites_kostenloses(&[free_a.clone()], &firma));
+        // dasselbe Konto erneut verbinden ist kein zweites
+        assert!(!zweites_kostenloses(&[free_a.clone()], &z("neu", "a@x", Some(true))));
+        assert_eq!(kostenlos_aus(r#"{"version":2,"kostenlos":true}"#), Some(true));
+        assert_eq!(kostenlos_aus(r#"{"version":2}"#), None);
+    }
+
 }
