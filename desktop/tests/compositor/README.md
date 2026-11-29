@@ -24,6 +24,10 @@ tests/compositor/tray-container.sh --release  # as in CI
 
 The script builds the integration test, builds `Dockerfile.sway` and runs `tray.sh` in the container: headless Sway, a virtual Wayland keyboard (`wtype`) so the seat has a keyboard, then the test under `dbus-run-session`. The container gets `/dev/uinput` and `/dev/input` for the test keyboard (the device is created on the host, like in the other integration tests) and `target/` at the same path, because the test binary knows its paths absolutely. CI runs the same script.
 
+The test only registers when `TIPPKRAFT_TRAY_TEST_BUS=1` is set (only `tray.sh` sets it), no StatusNotifierWatcher is on the bus, and the bus address is not the session bus (`$XDG_RUNTIME_DIR/bus`, `/run/user/<uid>/bus`, abstract sockets). So it also refuses inside a desktop started with `dbus-run-session sway`.
+
+Device access: the container sees all of `/dev/input` (character devices 13:*), because the test keyboard is created through `/dev/uinput` at test time and its event number is not known in advance. Nothing in the container opens other devices (Sway runs headless without libinput, tippkraft only gets `--device` with the test keyboard), but a container user in the `input` group could read them. Run it only on machines where that is acceptable.
+
 There is no StatusNotifierWatcher in the container (it comes with plasmashell), so the test checks the item itself on the bus, not that a tray host shows it.
 
 ## Hyprland (nested, needs a running Wayland session and a GPU)
