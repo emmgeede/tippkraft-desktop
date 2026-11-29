@@ -51,14 +51,14 @@ pub fn beobachten(q: &Quelle, melden: &mut dyn FnMut(Option<String>)) -> Result<
 pub fn dauerhaft(mut melden: impl FnMut(Option<String>)) {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let Some(q) = erkennen(env) else {
-        eprintln!("tippkraft: kein unterstützter Compositor (Niri, Sway, Hyprland, KDE, GNOME) erkannt, Ausschlussliste ist ohne Wirkung");
+        crate::protokoll!(Warnung, "focus_watcher_missing"); // kein Niri, Sway, Hyprland, KDE, GNOME: Ausschlussliste ohne Wirkung
         return;
     };
     let mut gemeldet = false;
     loop {
         if let Err(e) = beobachten(&q, &mut melden) {
             if !gemeldet {
-                eprintln!("tippkraft: {e}, neuer Versuch alle 5 Sekunden");
+                crate::protokoll!(Warnung, "focus_watcher_error", error = crate::protokoll::Wert::fehler(&e), retry_s = 5u32);
                 gemeldet = true;
             }
         }

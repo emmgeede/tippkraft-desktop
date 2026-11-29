@@ -107,6 +107,8 @@ pub enum TrayAktion {
     Beenden,
     /// #196: zu Konto Nr. i wechseln
     Konto(usize),
+    /// #260: Protokoll in den Download-Ordner, Ordner und Mailentwurf öffnen
+    ProtokollSpeichern,
 }
 
 pub struct Tray {
@@ -180,6 +182,7 @@ impl ksni::Tray for Tray {
         ])
         .chain(self.konto_menue())
         .chain(vec![
+            eintrag(text(s, T::TrayProtokoll), TrayAktion::ProtokollSpeichern),
             ksni::MenuItem::Separator,
             eintrag(text(s, T::TrayBeenden), TrayAktion::Beenden),
         ])
@@ -225,5 +228,13 @@ mod tests {
 
         let offline = icon(64, &z(false, Verbindung::Offline));
         assert_eq!(px(&offline, 52, 52), [255, 0xf5, 0xb3, 0x01], "gelber Warnpunkt");
+    }
+
+    #[test]
+    fn protokoll_eintrag_ueber_beenden_260_ac5() {
+        use ksni::Tray as _;
+        let t = Tray { zustand: z(false, Verbindung::Verbunden), senden: Box::new(|_| {}) };
+        let labels: Vec<String> = t.menu().iter().map(|m| match m { ksni::MenuItem::Standard(s) => s.label.clone(), ksni::MenuItem::Separator => "---".into(), _ => "?".into() }).collect();
+        assert_eq!(labels[labels.len() - 3..], ["Protokoll für den Support speichern…", "---", "Beenden"]);
     }
 }

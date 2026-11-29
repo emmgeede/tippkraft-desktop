@@ -17,7 +17,8 @@ use tippkraft::format::Aktion;
 use tippkraft::format::{self, Stand};
 use tippkraft::sync::{self, Pfade, Verbindung, Zugang};
 use tippkraft::i18n::{self, Sprache, T, tr};
-use tippkraft::{steuerung, wayland};
+use tippkraft::protokoll::Wert;
+use tippkraft::{protokoll, steuerung, wayland};
 use xkbcommon::xkb;
 
 const WATCHDOG: Duration = Duration::from_secs(2);
@@ -46,6 +47,7 @@ fn main() {
         Some("login") => Err(format!("{}\n\n{}", tr(T::LoginWeg), tr(T::Hilfe))),
         Some("status") => status(&pfade),
         Some("pause") => pause(&pfade),
+        Some("logs") => logs(&pfade, &args[1..]),
         Some("einrichten" | "setup") => einrichten(&args[1..]),
         Some("popup") => popup(),
         // F22: zeigt jeden erkannten Fensterwechsel (Fehlersuche, Container-Tests)
@@ -80,6 +82,8 @@ fn main() {
     };
     if let Err(e) = ergebnis {
         eprintln!("tippkraft: {e}");
+        protokoll!(Info, "exit", error = Wert::fehler(&e)); // nur im Daemon, dort ins Protokoll
+        protokoll::leeren();
         std::process::exit(1);
     }
 }
@@ -290,6 +294,91 @@ fn status(pfade: &Pfade) -> Result<(), String> {
     Ok(())
 }
 
+fn compositor() -> &'static str {
+    use tippkraft::fokus::Quelle;
+    match tippkraft::fokus::erkennen(|k| std::env::var(k).ok().filter(|v| !v.is_empty())) {
+        Some(Quelle::Niri(_)) => "niri",
+        Some(Quelle::Sway(_)) => "sway",
+        Some(Quelle::Hyprland(_)) => "hyprland",
+        Some(Quelle::Kde) => "kde",
+        Some(Quelle::Gnome) => "gnome",
+        Some(Quelle::X11) => "x11",
+        None => "unknown",
+    }
+}
+
+fn ausgabeweg(sitzung: tippkraft::uinput::Sitzung) -> &'static str {
+    if sitzung == tippkraft::uinput::Sitzung::Wlroots { "wayland" } else { "uinput" }
+}
+
+/// #260: aktives Konto nur als Nummer, nie die E-Mail
+fn konto_info(pfade: &Pfade) -> String {
+    let k = sync::konten_laden(pfade);
+    match sync::aktiv_index(pfade, &k) {
+        Some(i) => format!("{} of {}", i + 1, k.len()),
+        None => format!("none of {}", k.len()),
+    }
+}
+
+/// Kopf der Exportdatei: Version, Umgebung, Status wie `tippkraft status` (#260 AC-5)
+fn export_kopf(status: &str, konto: &str) -> String {
+    let env = |k: &str| Wert::name(&std::env::var(k).unwrap_or_default());
+    let sitzung = tippkraft::uinput::sitzung(|k| std::env::var(k).ok().filter(|v| !v.is_empty()));
+    format!(
+        "tippkraft {} support log\ncreated: {}\ndesktop: {}, session_type: {}, compositor: {}, output: {}\naccount: {konto}\nstatus: {status}\n\nContains events, times and errors only. No keystrokes, snippet contents, popup values, clipboard, window titles, email addresses or tokens.",
+        env!("CARGO_PKG_VERSION"),
+        chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%:z"),
+        env("XDG_CURRENT_DESKTOP"),
+        env("XDG_SESSION_TYPE"),
+        compositor(),
+        ausgabeweg(sitzung),
+    )
+}
+
+fn protokoll_datei(kopf: &str) -> Result<PathBuf, String> {
+    protokoll::leeren();
+    let inhalt = protokoll::export(&protokoll::verzeichnis(), kopf, tr(T::ProtokollLeer));
+    protokoll::speichern(&protokoll::download_ordner(), &inhalt, chrono::Local::now()).map_err(|e| e.to_string())
+}
+
+/// `tippkraft logs [--print]`: liest die Dateien direkt, braucht keinen laufenden Daemon (#260 AC-6)
+fn logs(pfade: &Pfade, args: &[String]) -> Result<(), String> {
+    let status = || steuerung::senden(&pfade.socket, "status").unwrap_or_else(|| tr(T::LaeuftNicht).into());
+    match args.first().map(String::as_str) {
+        Some("--help" | "-h" | "hilfe") => println!("{}", tr(T::LogsHilfe)),
+        Some("--print") => print!("{}", protokoll::export(&protokoll::verzeichnis(), &export_kopf(&status(), &konto_info(pfade)), tr(T::ProtokollLeer))),
+        None => println!("{}", protokoll_datei(&export_kopf(&status(), &konto_info(pfade)))?.display()),
+        Some(_) => return Err(tr(T::LogsHilfe).into()),
+    }
+    Ok(())
+}
+
+/// Tray: Datei speichern, Ordner und Mailentwurf öffnen, Pfad immer als Benachrichtigung (auch ohne xdg-open/Mailprogramm)
+fn protokoll_senden(kopf: &str) {
+    match protokoll_datei(kopf) {
+        Ok(pfad) => {
+            protokoll!(Info, "log_exported", via = "tray");
+            let oeffnen = std::env::var("TIPPKRAFT_BROWSER").unwrap_or_else(|_| "xdg-open".into());
+            let name = pfad.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if let Some(ordner) = pfad.parent() {
+                let _ = std::process::Command::new(&oeffnen).arg(ordner).spawn();
+            }
+            let s = i18n::aktuell();
+            let mail = format!(
+                "mailto:support@tippkraft.com?subject={}&body={}",
+                protokoll::url_kodieren(&i18n::f(s, T::MailBetreff, &[&env!("CARGO_PKG_VERSION")])),
+                protokoll::url_kodieren(&i18n::f(s, T::MailText, &[&name]))
+            );
+            let _ = std::process::Command::new(&oeffnen).arg(mail).spawn();
+            benachrichtigen(&i18n::f(s, T::ProtokollGespeichert, &[&protokoll::ohne_home(&pfad.display().to_string())]));
+        }
+        Err(e) => {
+            protokoll!(Fehler, "log_export_failed", error = Wert::fehler(&e));
+            benachrichtigen(&i18n::f(i18n::aktuell(), T::ProtokollFehler, &[&e]));
+        }
+    }
+}
+
 fn pause(pfade: &Pfade) -> Result<(), String> {
     let antwort = steuerung::senden(&pfade.socket, "pause").ok_or(tr(T::LaeuftNicht))?;
     let text = format!("tippkraft {antwort}");
@@ -373,8 +462,9 @@ fn einrichten(args: &[String]) -> Result<(), String> {
 
 fn stand_laden(pfad: &PathBuf) -> Stand {
     match std::fs::read_to_string(pfad) {
-        Ok(json) => format::parse(&json).unwrap_or_else(|e| {
-            eprintln!("tippkraft: {e} ({})", pfad.display());
+        // Parse-Fehler von serde zitieren Werte aus der Datei, deshalb ohne Fehlertext (#260 AC-3)
+        Ok(json) => format::parse(&json).unwrap_or_else(|_| {
+            protokoll!(Fehler, "state_invalid");
             Stand::default()
         }),
         Err(_) => Stand::default(),
@@ -572,6 +662,8 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
     // Zuerst den Steuer-Socket: läuft schon ein Daemon, keine Tastatur anfassen
     let (steuer_tx, steuer_rx) = mpsc::channel::<(String, Sender<String>)>();
     steuerung::lauschen(&pfade.socket, steuer_tx)?;
+    // #260: erst jetzt, ein zweiter Daemon (Socket belegt) schreibt nicht ins Protokoll
+    protokoll::starten(protokoll::verzeichnis());
     {
         let tx = tx.clone();
         std::thread::spawn(move || {
@@ -600,7 +692,7 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                 tippkraft::ablage::KdeAblage::starten().map(|a| Box::new(a) as _)
             };
             a.unwrap_or_else(|e| {
-                eprintln!("tippkraft: {e}. Formatierte Bausteine werden als reiner Text getippt.");
+                protokoll!(Warnung, "clipboard_unavailable", error = Wert::fehler(&e));
                 Box::new(tippkraft::uinput::KeineAblage)
             })
         }
@@ -627,6 +719,7 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
     // Geräte: mit --geraet nur diese (Tests), sonst alle Tastaturen übernehmen und Zeiger nur lesen
     let mut tasten: AttributeSet<KeyCode> = AttributeSet::new();
     let mut griffe: Vec<OwnedFd> = vec![];
+    let mut tastaturen: Vec<String> = vec![];
     let geraete: Vec<(Device, bool)> = if o.geraete.is_empty() {
         evdev::enumerate()
             .filter_map(|(_, d)| if ist_tastatur(&d) { Some((d, true)) } else if ist_zeiger(&d) { Some((d, false)) } else { None })
@@ -647,6 +740,7 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
             }
             uebernehmen(&mut d).map_err(|e| format!("Tastatur {} nicht übernehmbar: {e}", d.name().unwrap_or("?")))?;
             griffe.push(d.as_fd().try_clone_to_owned().map_err(|e| e.to_string())?);
+            tastaturen.push(d.name().unwrap_or("?").to_string());
         }
         lesen(d, tx.clone(), tastatur);
     }
@@ -689,7 +783,7 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
             senden: Box::new(move |a| drop(tx.send(Ereignis::Tray(a)))),
         };
         // Dienst startet oft vor der DMS-Leiste: dann warten, bis der Watcher da ist, statt aufzugeben
-        t.assume_sni_available(true).spawn().map_err(|e| eprintln!("tippkraft: kein Tray-Icon ({e})")).ok()
+        t.assume_sni_available(true).spawn().map_err(|e| protokoll!(Warnung, "tray_unavailable", error = Wert::fehler(&e))).ok()
     } else {
         None
     };
@@ -702,7 +796,8 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_millis(250));
             if jetzt_ms().saturating_sub(herzschlag.load(Ordering::Relaxed)) > WATCHDOG.as_millis() as u64 {
-                eprintln!("tippkraft: Hauptschleife hängt, beende mich, damit die Tastatur frei wird");
+                protokoll!(Fehler, "watchdog_exit", stalled_ms = jetzt_ms().saturating_sub(herzschlag.load(Ordering::Relaxed)));
+                protokoll::leeren();
                 std::process::exit(3);
             }
         });
@@ -710,6 +805,13 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
     let test_haengen = std::env::var_os("TIPPKRAFT_TEST_HAENGEN").is_some();
 
     eprintln!("tippkraft: bereit ({} Tastatur(en), {})", griffe.len(), if o.trocken { "trocken" } else { "aktiv" });
+    // #260 AC-2: Umgebung beim Start
+    let env = |k: &str| Wert::name(&std::env::var(k).unwrap_or_default());
+    let ausgabe = if o.trocken { "dry_run" } else { ausgabeweg(sitzung) };
+    protokoll!(Info, "start", version = env!("CARGO_PKG_VERSION"), desktop = env("XDG_CURRENT_DESKTOP"), session_type = env("XDG_SESSION_TYPE"), compositor = compositor(), output = ausgabe, clipboard = ablage.vorhanden(), focus_watcher = fokus_beobachtet, keyboards = griffe.len());
+    for name in &tastaturen {
+        protokoll!(Info, "keyboard", name = Wert::name(name));
+    }
     let mut gedrueckt: HashSet<KeyCode> = HashSet::new();
     let mut weitergegeben: HashSet<KeyCode> = HashSet::new();
     let mut zurueckgehalten: HashSet<KeyCode> = HashSet::new();
@@ -799,15 +901,20 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                 continue;
             }
             Ereignis::Fokus(app) => {
+                protokoll!(Info, "focus", app = Wert::app(app.as_deref()));
                 tippkraft::uinput::STRG_V.store(tippkraft::uinput::strg_v_fuer(app.as_deref()), std::sync::atomic::Ordering::Relaxed);
                 engine.fokus(app.as_deref());
                 continue;
             }
             Ereignis::Sync(sync::Meldung::Verbindung(v)) => {
+                if v != verbindung {
+                    protokoll!(Info, "sync_state", state = protokoll::verbindung(v));
+                }
                 verbindung = v;
                 continue;
             }
             Ereignis::Sync(sync::Meldung::Stand(s)) => {
+                protokoll!(Info, "sync_snapshot", snippets = s.bausteine.len());
                 i18n::setzen(Sprache::fuer(s.sprache.as_deref()));
                 update = s.desktop_version.clone().filter(|v| tippkraft::format::neuer(v, env!("CARGO_PKG_VERSION")));
                 engine.stand(s);
@@ -818,6 +925,7 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                 let text = match befehl.as_str() {
                     "pause" if pausiert || greifen_ausstehend => {
                         greifen_ausstehend = true;
+                        protokoll!(Info, "pause", paused = false);
                         tr(T::Aktiv).to_string()
                     }
                     "pause" => {
@@ -832,6 +940,7 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                         }
                         engine.eingabe(Eingabe::Zuruecksetzen);
                         pausiert = true;
+                        protokoll!(Info, "pause", paused = true);
                         tr(T::Pausiert).to_string()
                     }
                     "status" => {
@@ -881,13 +990,24 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                             let _ = std::process::Command::new(exe).arg("connect").spawn();
                         }
                     }
+                    TrayAktion::ProtokollSpeichern => {
+                        // Status wie `tippkraft status` über denselben Weg holen, Datei im eigenen Thread schreiben
+                        let (atx, arx) = mpsc::channel();
+                        let _ = tx.send(Ereignis::Steuerung("status".into(), atx));
+                        let konto = konto_info(&pfade);
+                        std::thread::spawn(move || {
+                            let status = arx.recv_timeout(Duration::from_secs(3)).unwrap_or_default();
+                            protokoll_senden(&export_kopf(&status, &konto));
+                        });
+                    }
                     TrayAktion::Beenden => {
                         if let Some(w) = &mut weitergabe {
                             for k in weitergegeben.drain() {
                                 let _ = w.emit(&[InputEvent::new(EventType::KEY.0, k.code(), 0)]);
                             }
                         }
-                        eprintln!("tippkraft: über das Tray beendet");
+                        protokoll!(Info, "quit", via = "tray");
+                        protokoll::leeren();
                         std::process::exit(0);
                     }
                 }
@@ -899,12 +1019,14 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                     engine.merken(tippkraft::format::auswerten(&inhalt, w, &auto).variablen);
                 }
                 let werte_vorhanden = werte.is_some();
+                let werte_anzahl = werte.as_ref().map(|w| w.len());
                 let (loeschen, aktionen) = match (werte, html) {
                     (Some(w), Some(h)) => (loeschen, tippkraft::engine::nach_popup_formatiert(&h, &inhalt, &w, &auto, gross)),
                     (Some(w), None) => (loeschen, nach_popup(&inhalt, &w, &auto, gross)),
                     // Abbruch: nichts löschen, nur den zurückgehaltenen Auslöser nachholen
                     (None, _) => (0, abbruch),
                 };
+                protokoll::popup_fertig(werte_anzahl, loeschen, &aktionen);
                 if o.trocken {
                     println!("ersetzen loeschen={loeschen} {aktionen:?}");
                 } else {
@@ -918,6 +1040,12 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                         herzschlag.store(jetzt_ms(), Ordering::Relaxed); // Watchdog (2 s) darf während des Wartens nicht auslösen
                         std::thread::sleep(FOKUS_SCHRITT);
                     };
+                    let ergebnis = match wahl {
+                        Fokuswahl::TippenNachRuhe => "back",
+                        Fokuswahl::TippenFallback => "fallback",
+                        _ => "clipboard",
+                    };
+                    protokoll!(Info, "focus_wait", result = ergebnis, waited_ms = start.elapsed().as_millis(), app = Wert::app(aktuelle_app.lock().unwrap().as_deref()));
                     if wahl == Fokuswahl::Ablage {
                         // nie ins falsche Fenster tippen: Text in die Zwischenablage, dem Nutzer Bescheid geben
                         let text: String = aktionen.iter().map(|a| match a { Aktion::Text(t) | Aktion::Html { text: t, .. } => t.as_str(), _ => "" }).collect();
@@ -925,14 +1053,17 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                         if werte_vorhanden && !text.is_empty() {
                             match ablage.setzen(&text) {
                                 Ok(()) => benachrichtigen(&format!("tippkraft: {}", tr(T::FokusFehlt))),
-                                Err(e) => benachrichtigen(&format!("tippkraft: {} ({e})", tr(T::FokusFehltAblage))),
+                                Err(e) => {
+                                    protokoll!(Fehler, "clipboard_failed", error = Wert::fehler(&e));
+                                    benachrichtigen(&format!("tippkraft: {} ({e})", tr(T::FokusFehltAblage)))
+                                }
                             }
                         }
                         continue;
                     }
                     std::thread::sleep(if wahl == Fokuswahl::TippenNachRuhe { FOKUS_RUHE } else { Duration::from_millis(200) });
                     if let Err(e) = ausgeben(wl.as_mut(), sitzung, &state, weitergabe.as_mut(), ablage.as_mut(), loeschen, &aktionen, o.verzoegerung, &|| herzschlag.store(jetzt_ms(), Ordering::Relaxed)) {
-                        eprintln!("tippkraft: Ausgabe fehlgeschlagen: {e}");
+                        protokoll!(Fehler, "output_failed", after = "popup", error = Wert::fehler(&e));
                     }
                 }
                 continue;
@@ -987,7 +1118,8 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
             _ => {
                 gedrueckt.insert(key);
                 if key == KeyCode::KEY_BACKSPACE && gedrueckt.contains(&KeyCode::KEY_LEFTCTRL) && gedrueckt.contains(&KeyCode::KEY_LEFTALT) {
-                    eprintln!("tippkraft: Notausschalter (Strg+Alt+Backspace), beende mich");
+                    protokoll!(Warnung, "quit", via = "emergency_stop");
+                    protokoll::leeren();
                     std::process::exit(0);
                 }
                 let eingabe = klassifizieren(key, &state);
@@ -995,6 +1127,9 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                 // Zeichen ohne Leertaste/Enter/Tab = Sofort-Kürzel: Taste geht durch, die Engine löscht das ganze Kürzel
                 let sofort = matches!(eingabe, Some(Eingabe::Zeichen(_)));
                 let entscheidung = eingabe.map_or(Entscheidung::Durchlassen, |e| engine.eingabe(e));
+                if !matches!(entscheidung, Entscheidung::Durchlassen) {
+                    protokoll::entscheidung(&entscheidung, sofort, aktuelle_app.lock().unwrap().as_deref());
+                }
                 match entscheidung {
                     Entscheidung::Durchlassen => weiter(1),
                     Entscheidung::Popup { titel, loeschen, inhalt, html, gross, abbruch } => {
@@ -1011,7 +1146,7 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                             // kurz warten, damit bereits weitergegebene Tasten vor der Ausgabe ankommen
                             std::thread::sleep(Duration::from_millis(15));
                             if let Err(e) = ausgeben(wl.as_mut(), sitzung, &state, weitergabe.as_mut(), ablage.as_mut(), loeschen, &aktionen, o.verzoegerung, &|| herzschlag.store(jetzt_ms(), Ordering::Relaxed)) {
-                                eprintln!("tippkraft: Ausgabe fehlgeschlagen: {e}");
+                                protokoll!(Fehler, "output_failed", after = "shortcut", error = Wert::fehler(&e));
                             }
                         }
                     }
