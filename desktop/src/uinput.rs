@@ -309,16 +309,39 @@ mod sitzung_tests {
 }
 
 /// Zwischenablage für Fremdzeichen auf KDE (ext-data-control). `setzen` merkt sich den alten Inhalt.
+/// `lebt` setzt den Herzschlag, solange auf den Ablage-Thread gewartet wird (#262).
 pub trait Zwischenablage {
-    fn setzen(&mut self, text: &str) -> Result<(), String>;
-    fn zuruecksetzen(&mut self);
+    fn setzen(&mut self, text: &str, lebt: &dyn Fn()) -> Result<(), String>;
+    fn zuruecksetzen(&mut self, lebt: &dyn Fn());
     /// F10: HTML und reiner Text. Ohne HTML-Unterstützung nur der Text.
-    fn setzen_html(&mut self, _html: &str, text: &str) -> Result<(), String> {
-        self.setzen(text)
+    fn setzen_html(&mut self, _html: &str, text: &str, lebt: &dyn Fn()) -> Result<(), String> {
+        self.setzen(text, lebt)
     }
     /// Ohne Zwischenablage werden formatierte Bausteine getippt (F10 AC-13)
     fn vorhanden(&self) -> bool {
         true
+    }
+}
+
+/// #262: Gesamtzeit fürs Sichern der alten Zwischenablage (alle Formate, beide Auswahlen).
+/// Gehört sie einer hängenden App, wartet sonst jedes Format bis zu 500 ms.
+pub const SICHERN_MAX: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// #262: Auf die Antwort des Ablage-Threads warten und dabei alle 100 ms den Herzschlag setzen,
+/// damit der Watchdog (2 s) nicht auslöst, während der Thread noch die alte Zwischenablage liest.
+pub fn abwarten<T>(rx: &std::sync::mpsc::Receiver<T>, max: std::time::Duration, lebt: &dyn Fn()) -> Option<T> {
+    let ende = std::time::Instant::now() + max;
+    loop {
+        lebt();
+        let rest = ende.saturating_duration_since(std::time::Instant::now());
+        if rest.is_zero() {
+            return None;
+        }
+        match rx.recv_timeout(rest.min(std::time::Duration::from_millis(100))) {
+            Ok(t) => return Some(t),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
     }
 }
 
@@ -369,8 +392,8 @@ pub fn ausfuehren(
             }
             Schritt::Einfuegen(_) | Schritt::EinfuegenHtml { .. } => {
                 match s {
-                    Schritt::EinfuegenHtml { html, text } => ablage.setzen_html(html, text)?,
-                    Schritt::Einfuegen(text) => ablage.setzen(text)?,
+                    Schritt::EinfuegenHtml { html, text } => ablage.setzen_html(html, text, lebt)?,
+                    Schritt::Einfuegen(text) => ablage.setzen(text, lebt)?,
                     _ => unreachable!(),
                 }
                 // F10: grafische Programme brauchen Strg+V (Taste "v" im aktuellen Layout), Terminals Umschalt+Einfg
@@ -380,7 +403,7 @@ pub fn ausfuehren(
                 }
                 // Die App holt den Inhalt asynchron ab. ponytail: feste Wartezeit statt Abholung abzuwarten
                 std::thread::sleep(std::time::Duration::from_millis(150));
-                ablage.zuruecksetzen();
+                ablage.zuruecksetzen(lebt);
             }
         }
     }
@@ -390,21 +413,56 @@ pub fn ausfuehren(
 #[cfg(test)]
 mod ausfuehren_tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Größter Abstand zwischen zwei Herzschlägen, gezählt ab `start` bis jetzt
+    fn groesste_luecke(start: Instant, schlaege: Vec<Duration>) -> Duration {
+        let mut s = vec![Duration::ZERO];
+        s.extend(schlaege);
+        s.push(start.elapsed());
+        s.windows(2).map(|w| w[1] - w[0]).max().unwrap_or_default()
+    }
+
+    #[test]
+    fn abwarten_setzt_den_herzschlag_waehrend_die_ablage_haengt() {
+        // #262: der Ablage-Thread liest 600 ms lang die alte Zwischenablage einer hängenden App
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            let _ = tx.send(Ok::<(), String>(()));
+        });
+        let start = Instant::now();
+        let schlaege = std::cell::RefCell::new(vec![]);
+        assert_eq!(abwarten(&rx, Duration::from_secs(3), &|| schlaege.borrow_mut().push(start.elapsed())), Some(Ok(())));
+        let luecke = groesste_luecke(start, schlaege.into_inner());
+        assert!(luecke < Duration::from_millis(300), "{luecke:?} ohne Herzschlag, solange die Ablage hängt");
+    }
+
+    #[test]
+    fn abwarten_gibt_nach_der_frist_auf_und_schlaegt_bis_dahin() {
+        let (_tx, rx) = std::sync::mpsc::channel::<()>();
+        let start = Instant::now();
+        let schlaege = std::cell::RefCell::new(vec![]);
+        assert_eq!(abwarten(&rx, Duration::from_millis(450), &|| schlaege.borrow_mut().push(start.elapsed())), None);
+        assert!(start.elapsed() < Duration::from_millis(700), "{:?}", start.elapsed());
+        let luecke = groesste_luecke(start, schlaege.into_inner());
+        assert!(luecke < Duration::from_millis(300), "{luecke:?}");
+    }
 
     #[derive(Default)]
     struct Attrappe {
         log: Vec<String>,
     }
     impl Zwischenablage for Attrappe {
-        fn setzen(&mut self, text: &str) -> Result<(), String> {
+        fn setzen(&mut self, text: &str, _: &dyn Fn()) -> Result<(), String> {
             self.log.push(format!("setzen {text}"));
             Ok(())
         }
-        fn setzen_html(&mut self, html: &str, text: &str) -> Result<(), String> {
+        fn setzen_html(&mut self, html: &str, text: &str, _: &dyn Fn()) -> Result<(), String> {
             self.log.push(format!("html {html} | {text}"));
             Ok(())
         }
-        fn zuruecksetzen(&mut self) {
+        fn zuruecksetzen(&mut self, _: &dyn Fn()) {
             self.log.push("zurück".into());
         }
     }
@@ -468,10 +526,10 @@ pub fn aktuelles_layout(s: Sitzung) -> u32 {
 /// GNOME: Zwischenablage wird nie benutzt (Fremdzeichen per Unicode-Eingabe)
 pub struct KeineAblage;
 impl Zwischenablage for KeineAblage {
-    fn setzen(&mut self, _: &str) -> Result<(), String> {
+    fn setzen(&mut self, _: &str, _: &dyn Fn()) -> Result<(), String> {
         Err("keine Zwischenablage".into())
     }
-    fn zuruecksetzen(&mut self) {}
+    fn zuruecksetzen(&mut self, _: &dyn Fn()) {}
     fn vorhanden(&self) -> bool {
         false
     }
