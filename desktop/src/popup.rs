@@ -17,6 +17,13 @@ pub struct Anfrage {
     /// Datum, Zeitpunkt, Sprache, Zwischenablage, Variablen (F42), Zufall (F42). Gleiche Felder wie früher, deshalb flach.
     #[serde(flatten)]
     pub auto: Automatisch,
+    /// #263: Felder mit den zuletzt eingegebenen Werten vorbelegen (Tray „Abfragen vorbelegen“)
+    #[serde(default = "an")]
+    pub vorbelegen: bool,
+}
+
+fn an() -> bool {
+    true
 }
 
 #[derive(Serialize, Deserialize)]
@@ -35,10 +42,10 @@ pub struct Formular {
 }
 
 impl Formular {
-    /// F42 AC-4: mit vorhandenen Variablen vorbelegt
-    pub fn neu(inhalt: &str, auto: &Automatisch) -> Self {
+    /// F42 AC-4: mit vorhandenen Variablen vorbelegt, außer `vorbelegen` ist aus (#263)
+    pub fn neu(inhalt: &str, auto: &Automatisch, vorbelegen: bool) -> Self {
         let a = abfragen(inhalt);
-        let alt = |x: &Abfrage| auto.variablen.get(&x.name);
+        let alt = |x: &Abfrage| auto.variablen.get(&x.name).filter(|_| vorbelegen);
         let texte = a.iter().map(|x| alt(x).cloned().unwrap_or_default()).collect();
         let wahl = a.iter().map(|x| x.optionen.as_ref().and_then(|o| o.iter().position(|o| Some(o) == alt(x))).unwrap_or(0)).collect();
         Formular { texte, wahl, abfragen: a, aktiv: 0 }
@@ -351,7 +358,7 @@ fn start_hoehe(vorschau: &str, felder: usize) -> f32 {
 
 /// Zeigt das Popup und liefert die Werte, `None` bei Abbruch
 pub fn zeigen(anfrage: Anfrage) -> Result<Option<HashMap<String, String>>, String> {
-    let f = Formular::neu(&anfrage.inhalt, &anfrage.auto);
+    let f = Formular::neu(&anfrage.inhalt, &anfrage.auto, anfrage.vorbelegen);
     let hoehe = start_hoehe(&f.vorschau(&anfrage.inhalt, &anfrage.auto), f.abfragen.len());
     let ergebnis = Arc::new(Mutex::new(None));
     let app = App { anfrage, f, ergebnis: ergebnis.clone(), fokus_gesetzt: None, fehler: None, hoehe };
@@ -391,7 +398,7 @@ mod tests {
     #[test]
     fn formular_tab_auswahl_werte_vorschau_ac11_ac12() {
         let inhalt = "{{?Anrede:Herr|Frau|}} {{?Name}}, {{=datum}}[[Tab]] {{?Name}}";
-        let mut f = Formular::neu(inhalt, &Automatisch::default());
+        let mut f = Formular::neu(inhalt, &Automatisch::default(), true);
         let alle = [0, 1];
         assert_eq!(f.abfragen.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Anrede", "Name"]);
         assert_eq!(f.werte()["Anrede"], "Herr", "erste Option vorgewählt");
@@ -412,12 +419,31 @@ mod tests {
     }
 
     #[test]
+    fn ohne_vorbelegen_leer_aber_variablen_wirken_263() {
+        let inhalt = "{{?Betrag}} {{?Anrede:Herr|Frau}} für {{$Kunde}}";
+        let mut auto = Automatisch::default();
+        auto.variablen.insert("Anrede".into(), "Frau".into());
+        auto.variablen.insert("Betrag".into(), "12".into());
+        auto.variablen.insert("Kunde".into(), "Meier".into());
+        let f = Formular::neu(inhalt, &auto, false);
+        assert_eq!((f.texte[0].as_str(), f.werte()["Anrede"].as_str()), ("", "Herr"), "leer bzw. erste Option");
+        assert_eq!(f.vorschau(inhalt, &auto), " Herr für Meier", "{{$Kunde}} kommt weiter aus den gemerkten Werten");
+    }
+
+    #[test]
+    fn anfrage_ohne_feld_belegt_vor_263() {
+        // ältere Hauptprozesse schicken das Feld nicht: Standard an
+        let a: Anfrage = serde_json::from_str(r#"{"titel":"t","inhalt":"x","datum":"","jetzt":"","de":true,"zufall":0}"#).unwrap();
+        assert!(a.vorbelegen);
+    }
+
+    #[test]
     fn felder_ausblenden_vorbelegen_pruefen_f42_ac4_ac7_ac14_ac16() {
         let inhalt = "{{?Firma}}{{#if Firma}} z. Hd. {{?Ansprechpartner*}}{{#end}} {{?Betrag:number}} {{?Anrede:Herr|Frau}}";
         let mut auto = Automatisch::default();
         auto.variablen.insert("Anrede".into(), "Frau".into());
         auto.variablen.insert("Betrag".into(), "12".into());
-        let mut f = Formular::neu(inhalt, &auto);
+        let mut f = Formular::neu(inhalt, &auto, true);
         assert_eq!((f.texte[2].as_str(), f.werte()["Anrede"].as_str()), ("12", "Frau"), "vorbelegt");
         assert_eq!(f.sichtbar(inhalt, &auto), [0, 2, 3], "Ansprechpartner ausgeblendet");
         assert_eq!(f.fehler(&f.sichtbar(inhalt, &auto)), None, "ausgeblendetes Pflichtfeld zählt nicht");

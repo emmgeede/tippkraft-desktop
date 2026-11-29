@@ -628,6 +628,21 @@ fn popup_fuellt_aus_f8_ac6_ac7() {
     let anfrage: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{popup}.anfrage")).unwrap()).unwrap();
     assert_eq!(anfrage["titel"], "brief");
     assert!(anfrage["datum"].as_str().unwrap().len() == 10);
+    assert_eq!(anfrage["vorbelegen"], true, "#263: Standard an");
+}
+
+#[test]
+fn popup_ohne_vorbelegen_aus_den_lokalen_einstellungen_263() {
+    let popup = popup_ersatz("vorbelegen", Some(r#"{"werte":{"Anrede":"Frau","Name":"Muster"}}"#));
+    let u = umgebung("popup-vorbelegen");
+    let config = &u.iter().find(|(k, _)| k == "XDG_CONFIG_HOME").unwrap().1;
+    std::fs::create_dir_all(format!("{config}/tippkraft")).unwrap();
+    std::fs::write(format!("{config}/tippkraft/einstellungen.json"), r#"{"abfragenVorbelegen":false}"#).unwrap();
+    let mut l = starten_mit("popup-vorbelegen", &[("TIPPKRAFT_POPUP", &popup)], u, Some(STAND_BRIEF));
+    tippen(&mut l, &[KeyCode::KEY_B, KeyCode::KEY_R, KeyCode::KEY_I, KeyCode::KEY_E, KeyCode::KEY_F, KeyCode::KEY_SPACE]);
+    assert_eq!(l.stdout.recv_timeout(Duration::from_secs(3)).unwrap(), r#"ersetzen loeschen=5 [Text("Frau Muster, Muster")]"#);
+    let anfrage: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{popup}.anfrage")).unwrap()).unwrap();
+    assert_eq!(anfrage["vorbelegen"], false);
 }
 
 #[test]
