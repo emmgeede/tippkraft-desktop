@@ -23,7 +23,9 @@ impl Einstellungen {
         std::fs::read_to_string(pfad).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
     }
 
-    /// Atomar (temporäre Datei + rename), Ordner 0700 wie bei zugang.json
+    /// Atomar (temporäre Datei + rename), Ordner 0700 wie bei zugang.json.
+    /// Läuft beim Klick im Tray in der Hauptschleife, samt `sync_all`: bei einer Datei von wenigen Bytes Millisekunden.
+    /// Hängt die Platte länger als 2 s, beendet der Watchdog den Dienst und gibt die Tastaturen frei.
     pub fn speichern(&self, pfad: &Path) -> Result<(), String> {
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         crate::sync::privat_schreiben(pfad, json.as_bytes()).map_err(|e| e.to_string())
