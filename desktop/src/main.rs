@@ -63,10 +63,10 @@ fn main() {
         Some("ablage-test") => (|| {
             use tippkraft::uinput::Zwischenablage;
             let mut a = tippkraft::ablage::KdeAblage::starten()?;
-            a.setzen(args.get(1).map(String::as_str).unwrap_or("tippkraft"))?;
+            a.setzen(args.get(1).map(String::as_str).unwrap_or("tippkraft"), &|| {})?;
             println!("gesetzt");
             std::thread::sleep(Duration::from_secs(3));
-            a.zuruecksetzen();
+            a.zuruecksetzen(&|| {});
             println!("zurück");
             std::thread::sleep(Duration::from_secs(3));
             Ok(())
@@ -607,12 +607,12 @@ fn ausgeben(
             if let [Aktion::Html { .. }, ..] = teil {
                 for a in teil {
                     if let Aktion::Html { html, text } = a {
-                        ablage.setzen_html(html, text)?;
+                        ablage.setzen_html(html, text, lebt)?;
                         wl.tippen(loeschen, std::slice::from_ref(a), verzoegerung, lebt)?;
                         loeschen = 0;
                         // Die App holt den Inhalt asynchron ab. ponytail: feste Wartezeit wie bei uinput
                         std::thread::sleep(Duration::from_millis(150));
-                        ablage.zuruecksetzen();
+                        ablage.zuruecksetzen(lebt);
                     }
                 }
             } else {
@@ -1063,7 +1063,7 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                         let text: String = aktionen.iter().map(|a| match a { Aktion::Text(t) | Aktion::Html { text: t, .. } => t.as_str(), _ => "" }).collect();
                         // bei Abbruch (kein Text eingefügt) gibt es nichts zu melden; Meldung nur, wenn die Ablage wirklich gesetzt wurde
                         if werte_vorhanden && !text.is_empty() {
-                            match ablage.setzen(&text) {
+                            match ablage.setzen(&text, &|| herzschlag.store(jetzt_ms(), Ordering::Relaxed)) {
                                 Ok(()) => benachrichtigen(&format!("tippkraft: {}", tr(T::FokusFehlt))),
                                 Err(e) => {
                                     protokoll!(Fehler, "clipboard_failed", error = Wert::fehler(&e));

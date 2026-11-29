@@ -15,7 +15,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{CURRENT_TIME, NONE};
 
-use crate::uinput::Zwischenablage;
+use crate::uinput::{SICHERN_MAX, Zwischenablage, abwarten};
 
 type Fehler = Box<dyn std::error::Error>;
 
@@ -127,28 +127,28 @@ impl X11Ablage {
 }
 
 impl Zwischenablage for X11Ablage {
-    fn setzen(&mut self, text: &str) -> Result<(), String> {
+    fn setzen(&mut self, text: &str, lebt: &dyn Fn()) -> Result<(), String> {
         let (a, b) = channel();
         self.tx.send(Befehl::Setzen(text.to_string(), None, a)).map_err(|_| "Zwischenablage beendet")?;
-        let r = b.recv_timeout(Duration::from_secs(3)).map_err(|_| "Zwischenablage antwortet nicht".to_string())?;
+        let r = abwarten(&b, Duration::from_secs(3), lebt).ok_or("Zwischenablage antwortet nicht")?;
         if self.bruecke {
             std::thread::sleep(BRUECKE_PAUSE);
         }
         r
     }
-    fn setzen_html(&mut self, html: &str, text: &str) -> Result<(), String> {
+    fn setzen_html(&mut self, html: &str, text: &str, lebt: &dyn Fn()) -> Result<(), String> {
         let (a, b) = channel();
         self.tx.send(Befehl::Setzen(text.to_string(), Some(html.to_string()), a)).map_err(|_| "Zwischenablage beendet")?;
-        let r = b.recv_timeout(Duration::from_secs(3)).map_err(|_| "Zwischenablage antwortet nicht".to_string())?;
+        let r = abwarten(&b, Duration::from_secs(3), lebt).ok_or("Zwischenablage antwortet nicht")?;
         if self.bruecke {
             std::thread::sleep(BRUECKE_PAUSE);
         }
         r
     }
-    fn zuruecksetzen(&mut self) {
+    fn zuruecksetzen(&mut self, lebt: &dyn Fn()) {
         let (a, b) = channel();
         if self.tx.send(Befehl::Zurueck(a)).is_ok() {
-            let _ = b.recv_timeout(Duration::from_secs(3));
+            let _ = abwarten(&b, Duration::from_secs(3), lebt);
         }
     }
 }
@@ -191,7 +191,9 @@ impl Ablage {
                 Ok(Befehl::Setzen(text, html, antwort)) => {
                     abgeholt_vorher = self.abgeholt;
                     let sel = self.sel;
-                    gesichert = sel.map(|s| self.lesen(s));
+                    // #262: beide Auswahlen zusammen höchstens SICHERN_MAX
+                    let bis = Instant::now() + SICHERN_MAX;
+                    gesichert = sel.map(|s| self.lesen(s, bis));
                     let mut inhalt: Inhalt = self.text.iter().map(|t| (*t, text.as_bytes().to_vec())).collect();
                     if let Some(h) = html {
                         // F10: HTML zuerst anbieten
@@ -277,10 +279,10 @@ impl Ablage {
     }
 
     /// Ein Format der Auswahl abholen (leer = nicht vorhanden)
-    fn abholen(&mut self, s: Atom, ziel: Atom) -> Option<(Atom, Vec<u8>)> {
+    fn abholen(&mut self, s: Atom, ziel: Atom, bis: Instant) -> Option<(Atom, Vec<u8>)> {
         self.c.convert_selection(self.win, s, ziel, self.eigen, CURRENT_TIME).ok()?;
         self.c.flush().ok()?;
-        let ende = Instant::now() + Duration::from_millis(500);
+        let ende = (Instant::now() + Duration::from_millis(500)).min(bis);
         while Instant::now() < ende {
             let Some(e) = self.pumpen(Duration::from_millis(20)) else { continue };
             if e.selection != s || e.target != ziel {
@@ -299,15 +301,25 @@ impl Ablage {
         None
     }
 
-    /// Alle Formate der aktuellen Auswahl lesen. Gehört sie uns schon, unseren Inhalt nehmen.
-    fn lesen(&mut self, s: Atom) -> Inhalt {
+    /// Alle Formate der aktuellen Auswahl lesen, bis zur Frist `bis`. Gehört sie uns schon, unseren Inhalt nehmen.
+    fn lesen(&mut self, s: Atom, bis: Instant) -> Inhalt {
         if self.c.get_selection_owner(s).ok().and_then(|c| c.reply().ok()).map(|r| r.owner) == Some(self.win) {
             return self.liefern.get(&s).cloned().unwrap_or_default();
         }
-        let Some((_, liste)) = self.abholen(s, self.targets) else { return vec![] };
+        let Some((_, liste)) = self.abholen(s, self.targets, bis) else { return vec![] };
         let auslassen = ["TARGETS", "MULTIPLE", "TIMESTAMP", "SAVE_TARGETS", "DELETE", "INSERT_SELECTION", "INSERT_PROPERTY"].map(|n| atom(&self.c, n).unwrap_or(NONE));
         let ziele: Vec<Atom> = liste.chunks_exact(4).map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]])).filter(|t| !auslassen.contains(t)).collect();
-        ziele.into_iter().filter_map(|t| self.abholen(s, t).map(|(_, d)| (t, d))).collect()
+        let mut out = vec![];
+        for t in ziele {
+            if Instant::now() >= bis {
+                crate::protokoll!(Warnung, "clipboard_save_truncated", saved_formats = out.len());
+                break;
+            }
+            if let Some((_, d)) = self.abholen(s, t, bis) {
+                out.push((t, d));
+            }
+        }
+        out
     }
 }
 

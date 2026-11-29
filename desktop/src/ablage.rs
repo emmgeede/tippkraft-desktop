@@ -17,7 +17,7 @@ use wayland_protocols::ext::data_control::v1::client::ext_data_control_manager_v
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_offer_v1::{self as offer, ExtDataControlOfferV1};
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1::{self as source, ExtDataControlSourceV1};
 
-use crate::uinput::Zwischenablage;
+use crate::uinput::{SICHERN_MAX, Zwischenablage, abwarten};
 
 const TEXT: [&str; 4] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING"];
 /// Klipper (KDE) nimmt so markierte Einträge nicht in den Verlauf auf
@@ -71,20 +71,20 @@ impl KdeAblage {
 }
 
 impl Zwischenablage for KdeAblage {
-    fn setzen(&mut self, text: &str) -> Result<(), String> {
+    fn setzen(&mut self, text: &str, lebt: &dyn Fn()) -> Result<(), String> {
         let (a, b) = channel();
         self.tx.send(Befehl::Setzen(text.to_string(), None, a)).map_err(|_| "Zwischenablage beendet")?;
-        b.recv_timeout(Duration::from_secs(2)).map_err(|_| "Zwischenablage antwortet nicht".to_string())?
+        abwarten(&b, Duration::from_secs(2), lebt).ok_or("Zwischenablage antwortet nicht")?
     }
-    fn setzen_html(&mut self, html: &str, text: &str) -> Result<(), String> {
+    fn setzen_html(&mut self, html: &str, text: &str, lebt: &dyn Fn()) -> Result<(), String> {
         let (a, b) = channel();
         self.tx.send(Befehl::Setzen(text.to_string(), Some(html.to_string()), a)).map_err(|_| "Zwischenablage beendet")?;
-        b.recv_timeout(Duration::from_secs(2)).map_err(|_| "Zwischenablage antwortet nicht".to_string())?
+        abwarten(&b, Duration::from_secs(2), lebt).ok_or("Zwischenablage antwortet nicht")?
     }
-    fn zuruecksetzen(&mut self) {
+    fn zuruecksetzen(&mut self, lebt: &dyn Fn()) {
         let (a, b) = channel();
         if self.tx.send(Befehl::Zurueck(a)).is_ok() {
-            let _ = b.recv_timeout(Duration::from_secs(2));
+            let _ = abwarten(&b, Duration::from_secs(2), lebt);
         }
     }
 }
@@ -99,8 +99,10 @@ fn schleife(conn: Connection, mut queue: EventQueue<Zustand>, mut z: Zustand, mg
         match rx.try_recv() {
             Ok(Befehl::Setzen(text, html, antwort)) => {
                 abgeholt_vorher = z.abgeholt;
-                gesichert = z.aktuell.clone().map(|o| lesen(&conn, &mut queue, &mut z, &o)).unwrap_or_default();
-                gesichert_auswahl = z.auswahl.clone().map(|o| lesen(&conn, &mut queue, &mut z, &o)).unwrap_or_default();
+                // #262: beide Auswahlen zusammen höchstens SICHERN_MAX
+                let bis = std::time::Instant::now() + SICHERN_MAX;
+                gesichert = z.aktuell.clone().map(|o| lesen(&conn, &mut queue, &mut z, &o, bis)).unwrap_or_default();
+                gesichert_auswahl = z.auswahl.clone().map(|o| lesen(&conn, &mut queue, &mut z, &o, bis)).unwrap_or_default();
                 let mut inhalt: Inhalt = TEXT.iter().map(|m| (m.to_string(), text.as_bytes().to_vec())).collect();
                 if let Some(h) = html {
                     // F10: HTML zuerst anbieten, Programme nehmen das erste Format, das sie kennen
@@ -155,10 +157,14 @@ fn anbieten(mgr: &ExtDataControlManagerV1, geraet: &ExtDataControlDeviceV1, qh: 
     }
 }
 
-/// Alle Formate des aktuellen Inhalts lesen. Die Quelle ist eine andere App, also während des Lesens weiter pumpen.
-fn lesen(conn: &Connection, queue: &mut EventQueue<Zustand>, z: &mut Zustand, o: &ExtDataControlOfferV1) -> Inhalt {
+/// Alle Formate des aktuellen Inhalts lesen, bis zur Frist `bis`. Die Quelle ist eine andere App, also während des Lesens weiter pumpen.
+fn lesen(conn: &Connection, queue: &mut EventQueue<Zustand>, z: &mut Zustand, o: &ExtDataControlOfferV1, bis: std::time::Instant) -> Inhalt {
     let mut out = vec![];
     for m in z.mimes.get(&o.id()).cloned().unwrap_or_default() {
+        if std::time::Instant::now() >= bis {
+            crate::protokoll!(Warnung, "clipboard_save_truncated", saved_formats = out.len());
+            break;
+        }
         let Ok((r, w)) = rustix::pipe::pipe() else { continue };
         o.receive(m.clone(), w.as_fd());
         drop(w);
@@ -167,7 +173,7 @@ fn lesen(conn: &Connection, queue: &mut EventQueue<Zustand>, z: &mut Zustand, o:
         let _ = rustix::fs::fcntl_setfl(&datei, rustix::fs::OFlags::NONBLOCK);
         let mut daten = vec![];
         let mut puffer = [0u8; 65536];
-        let ende = std::time::Instant::now() + Duration::from_millis(500);
+        let ende = (std::time::Instant::now() + Duration::from_millis(500)).min(bis);
         loop {
             match datei.read(&mut puffer) {
                 Ok(0) => break,
