@@ -21,4 +21,5 @@ export WAYLAND_DISPLAY=$(basename "$sock")
 wtype -s 600000 -k Shift_L &
 sleep 0.5
 
-dbus-run-session -- "$TEST" --ignored --exact tray_meldet_sich_an_und_linksklick_pausiert_f13_ac1_ac4
+# Kennzeichen für den Test: nur hier, in eigener Sway- und D-Bus-Sitzung, darf er ein Tray-Symbol anmelden
+TIPPKRAFT_TRAY_TEST_BUS=1 dbus-run-session -- "$TEST" --ignored --exact tray_meldet_sich_an_und_linksklick_pausiert_f13_ac1_ac4

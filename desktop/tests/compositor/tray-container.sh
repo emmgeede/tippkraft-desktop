@@ -7,7 +7,8 @@ TEST=$(cargo test "$@" --test integration --no-run --message-format=json | sed -
 [ -x "$TEST" ] || { echo "Testbinärdatei nicht gefunden"; exit 1; }
 docker build -q -t tippkraft-sway-test -f tests/compositor/Dockerfile.sway tests/compositor > /dev/null
 # Der Test kennt den Pfad zu tippkraft und sein Temp-Verzeichnis absolut: target unter demselben Pfad einbinden.
-# Die Testtastatur entsteht über /dev/uinput, ihr event-Gerät erscheint in /dev/input (Major 13).
+# Die Testtastatur entsteht über /dev/uinput, ihr event-Gerät erscheint in /dev/input (Major 13). Die Nummer ist vorher
+# unbekannt, deshalb ganz /dev/input; im Container öffnet nur der Test sein eigenes Gerät (siehe README).
 # Ganzes target-Verzeichnis: neuere Cargo-Versionen legen die Testbinärdatei unter target/<profil>/build/… ab
 target=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 # dbus-daemon braucht einen passwd-Eintrag für die Nutzer-ID des Hosts (in CI 1001, im Image nur 1000)
