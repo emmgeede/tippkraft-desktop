@@ -656,8 +656,16 @@ fn popup_abbrechen_tippt_den_ausloeser_nach_f8_ac9() {
 
 // ---------- F13: Tray ----------
 
+/// Meldet ein echtes StatusNotifierItem an. In der Sitzung des Nutzers erschiene es in der Leiste
+/// (auch während Bildschirmaufnahmen), deshalb nur in eigener D-Bus-Sitzung (emmgeede/tippkraft#276):
+/// `dbus-run-session -- cargo test --test integration tray -- --ignored`
 #[test]
+#[ignore = "braucht eigene D-Bus-Sitzung: dbus-run-session -- cargo test --test integration tray -- --ignored"]
 fn tray_meldet_sich_an_und_linksklick_pausiert_f13_ac1_ac4() {
+    // Auch mit --ignored nie auf den Bus der Sitzung (systemd legt ihn unter $XDG_RUNTIME_DIR/bus an)
+    let bus = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
+    let sitzung = std::env::var("XDG_RUNTIME_DIR").map(|r| format!("unix:path={r}/bus"));
+    assert!(!bus.is_empty() && !sitzung.is_ok_and(|s| bus.starts_with(&s)), "nur unter dbus-run-session ausführen, nicht auf dem Bus der Sitzung ({bus})");
     let l = starten("tray", &[("TIPPKRAFT_TRAY", "1")]);
     let pid = l.kind.id();
     let name = format!("org.kde.StatusNotifierItem-{pid}-");
