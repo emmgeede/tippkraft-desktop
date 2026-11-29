@@ -29,7 +29,7 @@ pub enum Entscheidung {
     Durchlassen,
     /// Taste zurückhalten, `loeschen` Zeichen per Backspace entfernen, dann `aktionen` ausführen
     Ersetzen { loeschen: usize, aktionen: Vec<Aktion> },
-    /// Taste zurückhalten und Popup öffnen. Danach `nach_popup` tippen oder bei Abbruch `abbruch`.
+    /// Popup öffnen (Taste zurückhalten, außer bei Sofort-Kürzeln: dort ging sie schon durch). Danach `nach_popup` tippen oder bei Abbruch `abbruch`.
     Popup { titel: String, loeschen: usize, inhalt: String, html: Option<String>, gross: bool, abbruch: Vec<Aktion> },
 }
 
@@ -169,13 +169,13 @@ impl Engine {
             Eingabe::Zeichen(c) => {
                 self.puffer.push(c);
                 match self.treffer(Ausloeser::Sofort) {
-                    // das vervollständigende Zeichen ist nie beim Programm angekommen
-                    Some((b, getippt)) => self.ersetzen(b, getippt, 1, ""),
+                    // das letzte Zeichen geht durch (sichtbar), beim Ersetzen fällt das ganze Kürzel weg
+                    Some((b, getippt)) => self.ersetzen(b, getippt, ""),
                     None => Entscheidung::Durchlassen,
                 }
             }
             Eingabe::Leertaste => match self.treffer(Ausloeser::Leertaste) {
-                Some((b, getippt)) => self.ersetzen(b, getippt, 0, " "),
+                Some((b, getippt)) => self.ersetzen(b, getippt, " "),
                 None => {
                     self.puffer.push(' ');
                     Entscheidung::Durchlassen
@@ -184,7 +184,7 @@ impl Engine {
             Eingabe::Enter | Eingabe::Tab => {
                 let ausloeser = if e == Eingabe::Enter { Ausloeser::Enter } else { Ausloeser::Tab };
                 match self.treffer(ausloeser) {
-                    Some((b, getippt)) => self.ersetzen(b, getippt, 0, ""),
+                    Some((b, getippt)) => self.ersetzen(b, getippt, ""),
                     None => {
                         self.reset();
                         Entscheidung::Durchlassen
@@ -220,18 +220,18 @@ impl Engine {
         })
     }
 
-    /// `zurueckgehalten`: Zeichen des Kürzels, die nie ans Programm gingen. `nachsatz`: verbrauchter Auslöser für Rückgängig.
-    fn ersetzen(&mut self, b: Baustein, getippt: String, zurueckgehalten: usize, nachsatz: &str) -> Entscheidung {
+    /// `nachsatz`: verbrauchter Auslöser für Rückgängig.
+    fn ersetzen(&mut self, b: Baustein, getippt: String, nachsatz: &str) -> Entscheidung {
         let gross = !b.gross_klein_beachten && b.schreibweise_uebernehmen && gross_anfang(&getippt);
-        let loeschen = getippt.chars().count() - zurueckgehalten;
+        let loeschen = getippt.chars().count();
         self.puffer.0.clear();
         let auto = self.automatisch(&b.inhalt);
         // F42: nur Felder in gewählten Zweigen zählen. Kein sichtbares Feld, kein Popup.
         if !auswerten(&b.inhalt, &Default::default(), &auto).sichtbar.is_empty() {
             self.letzte = None;
-            // Bei Abbruch den zurückgehaltenen Auslöser nachholen, als wäre nichts passiert
+            // Bei Abbruch den zurückgehaltenen Auslöser nachholen (Sofort: nichts, das Kürzel steht noch da)
             let abbruch = match b.ausloeser {
-                Ausloeser::Sofort => vec![Aktion::Text(getippt.chars().last().map(String::from).unwrap_or_default())],
+                Ausloeser::Sofort => vec![],
                 Ausloeser::Leertaste => vec![Aktion::Text(" ".into())],
                 Ausloeser::Enter => vec![Aktion::Taste(Taste::Enter, 1)],
                 Ausloeser::Tab => vec![Aktion::Taste(Taste::Tab, 1)],
@@ -428,9 +428,9 @@ mod tests {
     }
 
     #[test]
-    fn sofort_haelt_das_letzte_zeichen_zurueck_ac2() {
+    fn sofort_laesst_das_letzte_zeichen_durch_und_loescht_das_ganze_kuerzel_ac2() {
         let mut e = engine(vec![b(";s", "Signatur", Ausloeser::Sofort)]);
-        assert_eq!(tippe(&mut e, ";s"), vec![Durchlassen, ersetzt(1, "Signatur")]);
+        assert_eq!(tippe(&mut e, ";s"), vec![Durchlassen, ersetzt(2, "Signatur")]);
     }
 
     #[test]
@@ -605,7 +605,7 @@ mod tests {
         let erwartet = |loeschen, gross, abbruch| Entscheidung::Popup { titel: "brief".into(), loeschen, inhalt: inhalt.into(), html: None, gross, abbruch };
         assert_eq!(tippe(&mut e, "brief ").last(), Some(&erwartet(5, false, vec![Aktion::Text(" ".into())])));
         assert!(matches!(tippe(&mut e, "Brief ").last(), Some(Entscheidung::Popup { titel, gross: true, .. }) if titel == "Brief"));
-        assert!(matches!(tippe(&mut e, ";p").last(), Some(Entscheidung::Popup { loeschen: 1, abbruch, .. }) if *abbruch == vec![Aktion::Text("p".into())]));
+        assert!(matches!(tippe(&mut e, ";p").last(), Some(Entscheidung::Popup { loeschen: 2, abbruch, .. }) if abbruch.is_empty()));
         tippe(&mut e, "pe");
         assert!(matches!(e.eingabe(Eingabe::Enter), Entscheidung::Popup { abbruch, .. } if abbruch == vec![Aktion::Taste(Taste::Enter, 1)]));
         // kein Rückgängig nach Popup-Bausteinen
@@ -719,7 +719,7 @@ mod tests {
         assert_eq!(tippe(&mut e, "{{iban").last(), Some(&Durchlassen));
         assert_eq!(tippe(&mut e, "}} {{mfg ").last(), Some(&Durchlassen));
         // ohne Klammern wie bisher
-        assert_eq!(tippe(&mut e, " iban").last(), Some(&ersetzt(3, "DE02")));
+        assert_eq!(tippe(&mut e, " iban").last(), Some(&ersetzt(4, "DE02")));
     }
 
     #[test]

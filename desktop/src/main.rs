@@ -959,16 +959,18 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                 }
                 let eingabe = klassifizieren(key, &state);
                 state.update_key(kc, xkb::KeyDirection::Down);
+                // Zeichen ohne Leertaste/Enter/Tab = Sofort-Kürzel: Taste geht durch, die Engine löscht das ganze Kürzel
+                let sofort = matches!(eingabe, Some(Eingabe::Zeichen(_)));
                 let entscheidung = eingabe.map_or(Entscheidung::Durchlassen, |e| engine.eingabe(e));
                 match entscheidung {
                     Entscheidung::Durchlassen => weiter(1),
                     Entscheidung::Popup { titel, loeschen, inhalt, html, gross, abbruch } => {
-                        zurueckgehalten.insert(key);
+                        if sofort { weiter(1) } else { zurueckgehalten.insert(key); }
                         let auto = engine.automatisch(&inhalt);
                         popup_starten(tx.clone(), titel, loeschen, inhalt, html, gross, abbruch, auto);
                     }
                     Entscheidung::Ersetzen { loeschen, aktionen } => {
-                        zurueckgehalten.insert(key);
+                        if sofort { weiter(1) } else { zurueckgehalten.insert(key); }
                         if o.trocken {
                             println!("ersetzen loeschen={loeschen} {aktionen:?}");
                         } else {
