@@ -61,7 +61,8 @@ jobs:
         run: |
           export XDG_RUNTIME_DIR=$(mktemp -d)
           chmod 700 "$XDG_RUNTIME_DIR"
-          export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman
+          # libinput (ohne Login-Sitzung über libseat noop), damit der Sitz eine Tastatur hat
+          export WLR_BACKENDS=headless,libinput LIBSEAT_BACKEND=noop WLR_RENDERER=pixman
           printf 'output HEADLESS-1 resolution 1024x768\n' > "$XDG_RUNTIME_DIR/config"
           sway -c "$XDG_RUNTIME_DIR/config" > "$XDG_RUNTIME_DIR/sway.log" 2>&1 &
           for _ in $(seq 100); do compgen -G "$XDG_RUNTIME_DIR/wayland-[0-9]" > /dev/null && break; sleep 0.1; done
