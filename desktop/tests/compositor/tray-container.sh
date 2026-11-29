@@ -14,6 +14,8 @@ pw=$(mktemp)
 trap 'rm -f "$pw"' EXIT
 printf 'root:x:0:0::/root:/bin/sh\ntester:x:%s:%s::/tmp:/bin/sh\n' "$(id -u)" "$(id -g)" > "$pw"
 chmod 644 "$pw"
+ls -ldn "$target" "$target/tmp" || true  # ponytail: Fehlersuche CI, wieder entfernen
+id
 docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp --group-add "$(stat -c %g /dev/uinput)" \
   --device /dev/uinput -v /dev/input:/dev/input --device-cgroup-rule='c 13:* rmw' \
   -v "$pw:/etc/passwd:ro" -v "$target:$target" -v "$PWD/tests/compositor/tray.sh:/test/tray.sh:ro" \
