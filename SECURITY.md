@@ -14,7 +14,7 @@ A text expander has to read your keyboard. That is a lot of trust to ask for, so
 | File | Content | Permissions |
 |---|---|---|
 | `~/.config/tippkraft/zugang.json` | server URL and device token | `0600`, folder `0700` |
-| `~/.config/tippkraft/einstellungen.json` | settings of this computer (prefill prompts on or off), no content | default |
+| `~/.config/tippkraft/einstellungen.json` | settings of this computer (prefill prompts on or off), no content | `0600`, folder `0700` |
 | `~/.local/share/tippkraft/stand.json` | your snippets and exclusion list | `0600`, folder `0700` |
 | `$XDG_RUNTIME_DIR/tippkraft.sock` | control socket for `pause`, `status` and the tray | `0600` |
 
