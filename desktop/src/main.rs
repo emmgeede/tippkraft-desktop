@@ -653,7 +653,8 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
     if griffe.is_empty() {
         return Err("Keine Tastatur gefunden (Gruppe input?)".into());
     }
-    // Fenster im Fokus laut Watcher; bleibt leer, wenn es keinen gibt (GNOME/X11, --device)
+    // Fenster im Fokus laut Watcher (Niri, Sway, Hyprland, KDE, GNOME, X11); bleibt leer ohne Watcher (--device, unbekannter Compositor).
+    // Die Watcher melden nur die app_id, keine Fenster-ID: zwei Fenster derselben App sind nicht unterscheidbar.
     let aktuelle_app: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
     let fokus_beobachtet = o.geraete.is_empty() && tippkraft::fokus::erkennen(|k| std::env::var(k).ok().filter(|v| !v.is_empty())).is_some();
     let mut weitergabe = if o.trocken {
@@ -914,15 +915,19 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                         if w != Fokuswahl::Warten {
                             break w;
                         }
-                        std::thread::sleep(Duration::from_millis(20));
+                        herzschlag.store(jetzt_ms(), Ordering::Relaxed); // Watchdog (2 s) darf während des Wartens nicht auslösen
+                        std::thread::sleep(FOKUS_SCHRITT);
                     };
                     if wahl == Fokuswahl::Ablage {
                         // nie ins falsche Fenster tippen: Text in die Zwischenablage, dem Nutzer Bescheid geben
                         let text: String = aktionen.iter().map(|a| match a { Aktion::Text(t) | Aktion::Html { text: t, .. } => t.as_str(), _ => "" }).collect();
-                        if !text.is_empty() && werte_vorhanden {
-                            let _ = ablage.setzen(&text);
+                        // bei Abbruch (kein Text eingefügt) gibt es nichts zu melden; Meldung nur, wenn die Ablage wirklich gesetzt wurde
+                        if werte_vorhanden && !text.is_empty() {
+                            match ablage.setzen(&text) {
+                                Ok(()) => benachrichtigen(&format!("tippkraft: {}", tr(T::FokusFehlt))),
+                                Err(e) => benachrichtigen(&format!("tippkraft: {} ({e})", tr(T::FokusFehltAblage))),
+                            }
                         }
-                        benachrichtigen(&format!("tippkraft: {}", tr(T::FokusFehlt)));
                         continue;
                     }
                     std::thread::sleep(if wahl == Fokuswahl::TippenNachRuhe { FOKUS_RUHE } else { Duration::from_millis(200) });
@@ -1017,6 +1022,7 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
 }
 
 const FOKUS_RUHE: Duration = Duration::from_millis(60);
+const FOKUS_SCHRITT: Duration = Duration::from_millis(20);
 const FOKUS_GRENZE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1024,7 +1030,7 @@ enum Fokuswahl {
     Warten,
     /// Fokus ist zurück: kurze Ruhezeit, dann tippen
     TippenNachRuhe,
-    /// kein Watcher (GNOME/X11) oder Zielfenster unbekannt: feste Wartezeit wie bisher
+    /// kein Watcher (--device, unbekannter Compositor) oder Zielfenster unbekannt: feste Wartezeit wie bisher
     TippenFallback,
     /// Fokus kam nicht zurück: nicht tippen, Text in die Zwischenablage
     Ablage,
@@ -1050,6 +1056,12 @@ fn durchtippen(weiter: &mut impl FnMut(i32), zurueckgehalten: &mut HashSet<KeyCo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fokus_warten_bleibt_unter_dem_watchdog() {
+        // Herzschlag kommt pro Warteschritt, dazu die 200 ms recv_timeout der Hauptschleife
+        assert!(FOKUS_SCHRITT + Duration::from_millis(200) < WATCHDOG);
+    }
 
     #[test]
     fn fokus_wahl_entscheidet_ueber_tippen() {
