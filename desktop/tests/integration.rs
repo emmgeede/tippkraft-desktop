@@ -656,16 +656,44 @@ fn popup_abbrechen_tippt_den_ausloeser_nach_f8_ac9() {
 
 // ---------- F13: Tray ----------
 
+/// #276: Ist `adresse` ein eigener Bus (dbus-run-session) und nicht der der Sitzung?
+/// Abgelehnt: leer, abstrakte Sockets (dbus-launch), `$XDG_RUNTIME_DIR/bus` und `/run/user/<uid>/bus`, auch mit `//`.
+fn eigener_bus(adresse: &str, laufzeit: Option<&str>, uid: u32) -> bool {
+    let normal = |p: &str| p.split('/').filter(|t| !t.is_empty()).collect::<Vec<_>>().join("/");
+    let sitzung: Vec<String> = laufzeit.into_iter().map(|r| format!("{r}/bus")).chain([format!("/run/user/{uid}/bus")]).map(|p| normal(&p)).collect();
+    !adresse.is_empty()
+        && adresse.split(';').filter(|e| !e.is_empty()).all(|e| {
+            let (art, rest) = e.split_once(':').unwrap_or((e, ""));
+            art == "unix"
+                && rest.split(',').all(|kv| match kv.split_once('=') {
+                    Some(("abstract", _)) => false,
+                    Some(("path", p)) => !sitzung.contains(&normal(p)),
+                    _ => true,
+                })
+        })
+}
+
+#[test]
+fn eigener_bus_erkennt_den_bus_der_sitzung_276() {
+    let r = Some("/run/user/1000");
+    assert!(eigener_bus("unix:path=/tmp/dbus-AbC,guid=12", r, 1000));
+    for b in ["", "unix:path=/run/user/1000/bus", "unix:path=/run/user/1000//bus", "unix:path=/run/user/1000/bus/", "unix:abstract=/tmp/dbus-x,guid=1", "unix:path=/tmp/x;unix:path=/run/user/1000/bus", "tcp:host=localhost,port=1"] {
+        assert!(!eigener_bus(b, r, 1000), "{b}");
+    }
+    assert!(!eigener_bus("unix:path=/run/user/1000/bus", None, 1000), "ohne XDG_RUNTIME_DIR");
+    assert!(!eigener_bus("unix:path=/x/rt/bus", Some("/x/rt/"), 1000), "eigenes XDG_RUNTIME_DIR");
+}
+
 /// Meldet ein echtes StatusNotifierItem an. In der Sitzung des Nutzers erschiene es in der Leiste
 /// (auch während Bildschirmaufnahmen), deshalb nur in eigener D-Bus-Sitzung (emmgeede/tippkraft#276):
 /// `dbus-run-session -- cargo test --test integration tray -- --ignored`
 #[test]
 #[ignore = "braucht eigene D-Bus-Sitzung: dbus-run-session -- cargo test --test integration tray -- --ignored"]
 fn tray_meldet_sich_an_und_linksklick_pausiert_f13_ac1_ac4() {
-    // Auch mit --ignored nie auf den Bus der Sitzung (systemd legt ihn unter $XDG_RUNTIME_DIR/bus an)
+    // Auch mit --ignored nie auf den Bus der Sitzung
     let bus = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
-    let sitzung = std::env::var("XDG_RUNTIME_DIR").map(|r| format!("unix:path={r}/bus"));
-    assert!(!bus.is_empty() && !sitzung.is_ok_and(|s| bus.starts_with(&s)), "nur unter dbus-run-session ausführen, nicht auf dem Bus der Sitzung ({bus})");
+    let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap());
+    assert!(eigener_bus(&bus, std::env::var("XDG_RUNTIME_DIR").ok().as_deref(), uid), "nur unter dbus-run-session ausführen, nicht auf dem Bus der Sitzung ({bus})");
     let l = starten("tray", &[("TIPPKRAFT_TRAY", "1")]);
     let pid = l.kind.id();
     let name = format!("org.kde.StatusNotifierItem-{pid}-");
