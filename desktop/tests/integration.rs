@@ -25,7 +25,8 @@ fn umgebung(name: &str) -> Vec<(String, String)> {
     // Socket-Pfade dürfen höchstens 108 Zeichen lang sein, deshalb das Laufzeitverzeichnis unter /run/user
     let lauf = std::path::PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or("/tmp".into())).join(format!("tk-test-{name}"));
     let _ = std::fs::remove_dir_all(&lauf);
-    for (var, d) in [("XDG_CONFIG_HOME", basis.join("config")), ("XDG_DATA_HOME", basis.join("data")), ("XDG_RUNTIME_DIR", lauf)] {
+    // XDG_STATE_HOME: das Protokoll (#260) der Tests landet nie im echten ~/.local/state
+    for (var, d) in [("XDG_CONFIG_HOME", basis.join("config")), ("XDG_DATA_HOME", basis.join("data")), ("XDG_RUNTIME_DIR", lauf), ("XDG_STATE_HOME", basis.join("state"))] {
         std::fs::create_dir_all(&d).unwrap();
         v.push((var.to_string(), d.to_string_lossy().into_owned()));
     }
@@ -757,4 +758,44 @@ fn einrichten_legt_tastenkuerzel_fuer_niri_an_und_fragt_nur_einmal_f43() {
         assert!(out.status.success());
         assert_eq!(std::fs::read_to_string(home.join(".config/tippkraft/tastenkuerzel")).unwrap(), "nein", "{option}");
     }
+}
+
+/// #260 AC-1, AC-2, AC-3, AC-6: Kürzel tippen, Protokoll ausgeben, Ereignisse da, keine Inhalte
+#[test]
+fn protokoll_mit_ereignissen_ohne_inhalte_260() {
+    let mut l = starten("protokoll", &[]);
+    tippen(&mut l, &[KeyCode::KEY_M, KeyCode::KEY_F, KeyCode::KEY_G, KeyCode::KEY_SPACE]);
+    l.stdout.recv_timeout(Duration::from_secs(2)).expect("keine Ersetzung");
+    tippen(&mut l, &[KeyCode::KEY_A, KeyCode::KEY_B, KeyCode::KEY_C, KeyCode::KEY_SPACE]);
+    let (code, out) = cli(&l.umgebung, &["logs", "--print"]);
+    assert_eq!(code, 0, "{out}");
+    for e in ["status: Zustand: aktiv", " INFO  start version=", "keyboards=1", "keyboard name=\"tippkraft-test-protokoll\"", "shortcut_replace delete=3 actions=1 chars=23"] {
+        assert!(out.contains(e), "{e} fehlt:\n{out}");
+    }
+    for g in ["Mit freundlichen", "mfg", "abc"] {
+        assert!(!out.contains(g), "{g} im Protokoll:\n{out}");
+    }
+    // Datei im Download-Ordner (ohne user-dirs: HOME), Pfad auf stdout, Rechte 0600
+    let home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("xdg-protokoll/home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut u = l.umgebung.clone();
+    u.push(("HOME".into(), home.to_string_lossy().into_owned()));
+    let (code, out) = cli(&u, &["logs"]);
+    assert_eq!(code, 0, "{out}");
+    let pfad = std::path::PathBuf::from(out.trim());
+    assert!(pfad.starts_with(&home) && pfad.file_name().unwrap().to_string_lossy().starts_with("tippkraft-protokoll-"), "{out}");
+    assert!(std::fs::read_to_string(&pfad).unwrap().contains("shortcut_replace"));
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&pfad).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+/// #260 AC-8, AC-10: ohne Protokoll nur der Kopf, Hilfe nennt Speicherort und was fehlt
+#[test]
+fn protokoll_leer_und_hilfe_260() {
+    let u = umgebung("protokoll-leer");
+    let (code, out) = cli(&u, &["logs", "--print"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("läuft nicht") && out.trim_end().ends_with("Kein Protokoll vorhanden"), "{out}");
+    let (_, hilfe) = cli(&u, &["logs", "--help"]);
+    assert!(hilfe.contains("~/.local/state/tippkraft/") && hilfe.contains("Zwischenablage"), "{hilfe}");
 }

@@ -129,6 +129,14 @@ pub enum T {
     KontoHinweis,
     KontoZweitesFrei,
     TrayKonto,
+    // #260: Protokoll für den Support
+    TrayProtokoll,
+    ProtokollLeer,
+    ProtokollGespeichert,
+    ProtokollFehler,
+    MailBetreff,
+    MailText,
+    LogsHilfe,
 }
 
 /// Text in der Sprache `s`. Platzhalter in Texten: {0}, {1}, … (siehe `f`)
@@ -147,6 +155,7 @@ pub fn text(s: Sprache, t: T) -> &'static str {
   tippkraft pause        Pause or resume (releases the keyboard)
   tippkraft overview     Show and filter all snippets (Mod+Alt+Space)
   tippkraft focus        Show the name of each window you click into (for excluded apps)
+  tippkraft logs         Save the log for support (tippkraft logs --help)
   tippkraft run [--delay MS] [--state FILE] [--device /dev/input/eventN] [--dry-run]
 
 Emergency stop: left Ctrl + left Alt + Backspace quits tippkraft immediately.",
@@ -161,6 +170,7 @@ Emergency stop: left Ctrl + left Alt + Backspace quits tippkraft immediately.",
   tippkraft pause        Pausieren bzw. fortsetzen (gibt die Tastatur frei)
   tippkraft overview     Alle Bausteine anzeigen und filtern (Mod+Alt+Leertaste)
   tippkraft focus        Namen jedes angeklickten Fensters zeigen (für die Ausschlussliste)
+  tippkraft logs         Protokoll für den Support speichern (tippkraft logs --help)
   tippkraft run [--delay MS] [--state DATEI] [--device /dev/input/eventN] [--dry-run]
 
 Notausschalter: linke Strg + linke Alt + Backspace beendet tippkraft sofort.",
@@ -256,6 +266,39 @@ Notausschalter: linke Strg + linke Alt + Backspace beendet tippkraft sofort.",
         AuslLeertaste => ("Space", "Leertaste"),
         AuslEnter => ("Enter", "Enter"),
         AuslTab => ("Tab", "Tab"),
+        TrayProtokoll => ("Save log for support…", "Protokoll für den Support speichern…"),
+        ProtokollLeer => ("No log available", "Kein Protokoll vorhanden"),
+        ProtokollGespeichert => ("Log saved: {0}. Please attach it to an email to support@tippkraft.com.", "Protokoll gespeichert: {0}. Bitte an eine Mail an support@tippkraft.com anhängen."),
+        ProtokollFehler => ("Could not save the log: {0}", "Protokoll konnte nicht gespeichert werden: {0}"),
+        MailBetreff => ("tippkraft log {0}", "tippkraft Protokoll {0}"),
+        MailText => (
+            "Please attach the file {0} from your Downloads folder and briefly describe what went wrong:\n\n",
+            "Bitte hänge die Datei {0} aus deinem Download-Ordner an und beschreibe kurz, was schiefgelaufen ist:\n\n",
+        ),
+        LogsHilfe => (
+            "tippkraft logs: save the log for support
+
+  tippkraft logs           Save tippkraft-protokoll-<date>.txt in your Downloads folder and show its path
+  tippkraft logs --print   Print the same content in the terminal, without a file
+
+The log is in ~/.local/state/tippkraft/ ($XDG_STATE_HOME/tippkraft), at most 5 files of 1 MB each.
+It contains events, times and errors: version, desktop, keyboards, when a shortcut fired,
+popups, focus changes (app name only), output errors and sync.
+It never contains what you type, snippet contents, popup values, the clipboard, window titles,
+email addresses or tokens. Snippets appear only as lengths.
+The file stays on your computer until you send it. To delete the log, delete the folder.",
+            "tippkraft logs: Protokoll für den Support speichern
+
+  tippkraft logs           tippkraft-protokoll-<datum>.txt im Download-Ordner speichern und den Pfad zeigen
+  tippkraft logs --print   Denselben Inhalt im Terminal ausgeben, ohne Datei
+
+Das Protokoll liegt in ~/.local/state/tippkraft/ ($XDG_STATE_HOME/tippkraft), höchstens 5 Dateien zu 1 MB.
+Es enthält Ereignisse, Zeiten und Fehler: Version, Desktop, Tastaturen, wann ein Kürzel ausgelöst hat,
+Popups, Fensterwechsel (nur der App-Name), Ausgabefehler und Sync.
+Es enthält nie, was du tippst, Bausteininhalte, Werte aus Popups, die Zwischenablage, Fenstertitel,
+E-Mail-Adressen oder Tokens. Bausteine stehen nur als Länge darin.
+Die Datei bleibt auf deinem Rechner, bis du sie schickst. Zum Löschen den Ordner löschen.",
+        ),
     };
     if s == Sprache::De { de } else { en }
 }

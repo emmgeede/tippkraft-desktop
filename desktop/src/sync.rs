@@ -227,7 +227,8 @@ impl std::fmt::Display for Verbindung {
 enum Fehler {
     TokenUngueltig,
     TarifGrenze,
-    Netz(String),
+    /// HTTP-Status, falls der Server geantwortet hat, und die Meldung (ohne Body)
+    Netz(Option<u16>, String),
 }
 
 fn anfrage(z: &Zugang, pfad: &str, body_timeout: Option<Duration>) -> Result<ureq::http::Response<ureq::Body>, Fehler> {
@@ -240,7 +241,8 @@ fn anfrage(z: &Zugang, pfad: &str, body_timeout: Option<Duration>) -> Result<ure
     agent.get(format!("{}{pfad}", z.server)).header("Authorization", format!("Bearer {}", z.token)).call().map_err(|e| match e {
         ureq::Error::StatusCode(401) => Fehler::TokenUngueltig,
         ureq::Error::StatusCode(402) => Fehler::TarifGrenze,
-        e => Fehler::Netz(e.to_string()),
+        ureq::Error::StatusCode(s) => Fehler::Netz(Some(s), e.to_string()),
+        e => Fehler::Netz(None, e.to_string()),
     })
 }
 
@@ -249,7 +251,7 @@ pub fn zugang_speichern(pfade: &Pfade, z: &Zugang) -> Result<usize, String> {
     let mut res = anfrage(z, "/api/sync/snapshot", Some(Duration::from_secs(30))).map_err(|e| match e {
         Fehler::TokenUngueltig => tr(T::TokenWiderrufen).to_string(),
         Fehler::TarifGrenze => tr(T::VerbTarifGrenze).to_string(),
-        Fehler::Netz(e) => f(crate::i18n::aktuell(), T::ServerNichtErreichbar, &[&e]),
+        Fehler::Netz(_, e) => f(crate::i18n::aktuell(), T::ServerNichtErreichbar, &[&e]),
     })?;
     let json = res.body_mut().read_to_string().map_err(|e| e.to_string())?;
     let stand = format::parse(&json)?;
@@ -469,7 +471,9 @@ pub fn schleife(pfade: &Pfade, mut melden: impl FnMut(Meldung)) {
                 // Gerät getrennt oder Pro gebucht? Einmal pro Minute nachsehen.
                 std::thread::sleep(Duration::from_secs(60));
             }
-            Err(Fehler::Netz(_)) => {
+            // nur Status und Endpunkt, nie den Body (#260); 401/402 stehen als sync_state im Protokoll
+            Err(Fehler::Netz(status, _)) => {
+                crate::protokoll!(Info, "sync_error", endpoint = "stream", status = status.unwrap_or(0), retry_s = backoff);
                 melden(Meldung::Verbindung(Verbindung::Offline));
                 std::thread::sleep(Duration::from_secs(backoff));
                 backoff = naechster_backoff(backoff);
@@ -497,7 +501,7 @@ pub fn schleife(pfade: &Pfade, mut melden: impl FnMut(Meldung)) {
                                 z.kostenlos = Some(k);
                             }
                             if let Err(e) = privat_schreiben(&pfade.stand, data.as_bytes()) {
-                                eprintln!("tippkraft: Stand nicht speicherbar: {e}");
+                                crate::protokoll!(Fehler, "state_save_failed", error = crate::protokoll::Wert::fehler(&e));
                             }
                             melden(Meldung::Stand(stand));
                             // erst nach dem Stand, damit der Status nie "verbunden" mit altem Stand zeigt

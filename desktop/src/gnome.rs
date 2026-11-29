@@ -90,7 +90,7 @@ pub fn aktiv() -> bool {
 
 pub fn beobachten(melden: &mut dyn FnMut(Option<String>)) -> Result<(), String> {
     if let Some(Err(e)) = std::env::var_os("HOME").map(|h| installieren(std::path::Path::new(&h))) {
-        eprintln!("tippkraft: GNOME-Erweiterung nicht angelegt: {e}");
+        crate::protokoll!(Warnung, "gnome_extension_failed", error = crate::protokoll::Wert::fehler(&e));
     }
     let (_conn, rx) = crate::kde::dienst()?;
     loop {

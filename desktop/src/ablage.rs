@@ -120,7 +120,7 @@ fn schleife(conn: Connection, mut queue: EventQueue<Zustand>, mut z: Zustand, mg
                 }
                 if z.abgeholt == abgeholt_vorher {
                     // Fehlersuche: das Programm hat das Einfügen-Tastenkürzel nicht als Einfügen verstanden
-                    eprintln!("tippkraft: Zwischenablage wurde nicht abgeholt (nach {} ms zurückgestellt)", ABHOLUNG_MAX.as_millis());
+                    crate::protokoll!(Warnung, "clipboard_not_taken", after_ms = ABHOLUNG_MAX.as_millis());
                 }
                 // weitere Formate desselben Einfügens (erst text/html, dann text/plain)
                 pumpen(&conn, &mut queue, &mut z, 50);
