@@ -14,6 +14,8 @@ pub struct TrayZustand {
     pub update: Option<String>,
     /// #196: (Anzeigename, aktiv) je gespeichertem Konto
     pub konten: Vec<(String, bool)>,
+    /// #263: Häkchen „Abfragen vorbelegen“
+    pub vorbelegen: bool,
 }
 
 fn verbindung_kurz(s: Sprache, v: Verbindung) -> &'static str {
@@ -109,6 +111,8 @@ pub enum TrayAktion {
     Konto(usize),
     /// #260: Protokoll in den Download-Ordner, Ordner und Mailentwurf öffnen
     ProtokollSpeichern,
+    /// #263: Vorbelegen der Abfragen an/aus
+    Vorbelegen,
 }
 
 pub struct Tray {
@@ -182,6 +186,13 @@ impl ksni::Tray for Tray {
         ])
         .chain(self.konto_menue())
         .chain(vec![
+            ksni::menu::CheckmarkItem {
+                label: text(s, T::TrayVorbelegen).into(),
+                checked: self.zustand.vorbelegen,
+                activate: Box::new(|t: &mut Self| (t.senden)(TrayAktion::Vorbelegen)),
+                ..Default::default()
+            }
+            .into(),
             eintrag(text(s, T::TrayProtokoll), TrayAktion::ProtokollSpeichern),
             ksni::MenuItem::Separator,
             eintrag(text(s, T::TrayBeenden), TrayAktion::Beenden),
@@ -195,7 +206,7 @@ mod tests {
     use super::*;
 
     fn z(pausiert: bool, verbindung: Verbindung) -> TrayZustand {
-        TrayZustand { pausiert, verbindung, anzahl: 3, server: "http://localhost:4321".into(), sprache: Sprache::De, update: None, konten: Vec::new() }
+        TrayZustand { pausiert, verbindung, anzahl: 3, server: "http://localhost:4321".into(), sprache: Sprache::De, update: None, konten: Vec::new(), vorbelegen: true }
     }
 
     /// ARGB eines Pixels
@@ -228,6 +239,23 @@ mod tests {
 
         let offline = icon(64, &z(false, Verbindung::Offline));
         assert_eq!(px(&offline, 52, 52), [255, 0xf5, 0xb3, 0x01], "gelber Warnpunkt");
+    }
+
+    #[test]
+    fn haekchen_abfragen_vorbelegen_263() {
+        use ksni::Tray as _;
+        let gesendet = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let g = gesendet.clone();
+        for (vorbelegen, sprache, label) in [(true, Sprache::De, "Abfragen vorbelegen"), (false, Sprache::En, "Prefill prompts")] {
+            let g = g.clone();
+            let mut t = Tray { zustand: TrayZustand { vorbelegen, sprache, ..z(false, Verbindung::Verbunden) }, senden: Box::new(move |a| g.lock().unwrap().push(a)) };
+            let mut menue = t.menu();
+            let Some(ksni::MenuItem::Checkmark(h)) = menue.iter_mut().find(|m| matches!(m, ksni::MenuItem::Checkmark(c) if c.label == label)) else { panic!("kein Häkchen {label}") };
+            assert_eq!(h.checked, vorbelegen);
+            let activate = std::mem::replace(&mut h.activate, Box::new(|_| {}));
+            activate(&mut t);
+        }
+        assert_eq!(*gesendet.lock().unwrap(), [TrayAktion::Vorbelegen, TrayAktion::Vorbelegen]);
     }
 
     #[test]

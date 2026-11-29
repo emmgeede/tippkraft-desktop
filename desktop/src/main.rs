@@ -102,10 +102,10 @@ fn popup() -> Result<(), String> {
 
 /// Startet das Popup als eigenen Prozess, damit die Hauptschleife (Tastenweitergabe, Watchdog) weiterläuft
 #[allow(clippy::too_many_arguments)]
-fn popup_starten(tx: Sender<Ereignis>, titel: String, loeschen: usize, inhalt: String, html: Option<String>, gross: bool, abbruch: Vec<Aktion>, auto: tippkraft::format::Automatisch) {
+fn popup_starten(tx: Sender<Ereignis>, titel: String, loeschen: usize, inhalt: String, html: Option<String>, gross: bool, abbruch: Vec<Aktion>, auto: tippkraft::format::Automatisch, vorbelegen: bool) {
     std::thread::spawn(move || {
         let programm = std::env::var_os("TIPPKRAFT_POPUP").map(PathBuf::from).or_else(|| std::env::current_exe().ok()).unwrap_or_else(|| "tippkraft".into());
-        let anfrage = serde_json::to_string(&tippkraft::popup::Anfrage { titel, inhalt: inhalt.clone(), auto: auto.clone() }).unwrap();
+        let anfrage = serde_json::to_string(&tippkraft::popup::Anfrage { titel, inhalt: inhalt.clone(), auto: auto.clone(), vorbelegen }).unwrap();
         let werte = (|| {
             let mut kind = std::process::Command::new(&programm).arg("popup").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().ok()?;
             std::io::Write::write_all(&mut kind.stdin.take()?, anfrage.as_bytes()).ok()?;
@@ -774,12 +774,16 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
         std::thread::spawn(move || sync::schleife(&pfade, |m| drop(tx.send(Ereignis::Sync(m)))));
     }
 
+    // #263: lokale Einstellungen neben zugang.json, werden nicht synchronisiert
+    let einstellungen_pfad = pfade.zugang.with_file_name("einstellungen.json");
+    let mut einstellungen = tippkraft::einstellungen::Einstellungen::laden(&einstellungen_pfad);
+
     // Tray-Icon (F13). In Tests mit --geraet nur auf ausdrücklichen Wunsch.
     let tray = if o.geraete.is_empty() || std::env::var_os("TIPPKRAFT_TRAY").is_some() {
         use ksni::blocking::TrayMethods;
         let tx = tx.clone();
         let t = tippkraft::tray::Tray {
-            zustand: tippkraft::tray::TrayZustand { pausiert: false, verbindung: Verbindung::NichtAngemeldet, anzahl: engine.anzahl(), server: String::new(), sprache: i18n::aktuell(), update: None, konten: Vec::new() },
+            zustand: tippkraft::tray::TrayZustand { pausiert: false, verbindung: Verbindung::NichtAngemeldet, anzahl: engine.anzahl(), server: String::new(), sprache: i18n::aktuell(), update: None, konten: Vec::new(), vorbelegen: einstellungen.abfragen_vorbelegen },
             senden: Box::new(move |a| drop(tx.send(Ereignis::Tray(a)))),
         };
         // Dienst startet oft vor der DMS-Leiste: dann warten, bis der Watcher da ist, statt aufzugeben
@@ -856,6 +860,7 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                     let a = sync::aktiv_index(&pfade, &k);
                     k.iter().enumerate().map(|(i, z)| (z.name(), a == Some(i))).collect()
                 },
+                vorbelegen: einstellungen.abfragen_vorbelegen,
             };
             if tray_zustand.as_ref() != Some(&z) {
                 t.update(|t| t.zustand = z.clone());
@@ -988,6 +993,12 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                     TrayAktion::Verbinden => {
                         if let Ok(exe) = std::env::current_exe() {
                             let _ = std::process::Command::new(exe).arg("connect").spawn();
+                        }
+                    }
+                    TrayAktion::Vorbelegen => {
+                        einstellungen.abfragen_vorbelegen = !einstellungen.abfragen_vorbelegen;
+                        if let Err(e) = einstellungen.speichern(&einstellungen_pfad) {
+                            protokoll!(Warnung, "settings_save_failed", error = Wert::fehler(&e));
                         }
                     }
                     TrayAktion::ProtokollSpeichern => {
@@ -1138,7 +1149,7 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                         if sofort { durchtippen(&mut weiter, &mut zurueckgehalten, key) } else { zurueckgehalten.insert(key); }
                         let auto = engine.automatisch(&inhalt);
                         popup_ziel = aktuelle_app.lock().unwrap().clone();
-                        popup_starten(tx.clone(), titel, loeschen, inhalt, html, gross, abbruch, auto);
+                        popup_starten(tx.clone(), titel, loeschen, inhalt, html, gross, abbruch, auto, einstellungen.abfragen_vorbelegen);
                     }
                     Entscheidung::Ersetzen { loeschen, aktionen } => {
                         if sofort { durchtippen(&mut weiter, &mut zurueckgehalten, key) } else { zurueckgehalten.insert(key); }
