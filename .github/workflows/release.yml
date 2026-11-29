@@ -39,12 +39,12 @@ jobs:
         run: tests/compositor/sway.sh target/release/tippkraft
 
   tray:
-    # emmgeede/tippkraft#276: Tray-Test nur in eigener D-Bus-Sitzung, nie auf dem Bus einer echten Sitzung.
-    # Die Testtastatur braucht /dev/uinput und lesbare event-Geräte, tippkraft eine Wayland-Sitzung (Sway ohne Bildschirm).
+    # emmgeede/tippkraft#276: Tray-Test im Sway-Container mit eigener D-Bus-Sitzung, wie lokal (tests/compositor/tray-container.sh).
+    # Die Testtastatur braucht /dev/uinput und lesbare event-Geräte.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev pkg-config dbus-daemon sway
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev pkg-config
       - name: uinput freigeben
         run: |
           sudo modprobe uinput
@@ -53,22 +53,9 @@ jobs:
           sudo udevadm trigger
           sudo chmod 666 /dev/uinput
       - uses: dtolnay/rust-toolchain@stable
-      - name: Bauen
+      - name: Tray-Test im Container
         working-directory: desktop
-        run: cargo test --release --locked --test integration --no-run
-      - name: Tray-Test in eigener D-Bus-Sitzung
-        working-directory: desktop
-        run: |
-          export XDG_RUNTIME_DIR=$(mktemp -d)
-          chmod 700 "$XDG_RUNTIME_DIR"
-          # libinput (ohne Login-Sitzung über libseat noop), damit der Sitz eine Tastatur hat
-          export WLR_BACKENDS=headless,libinput LIBSEAT_BACKEND=noop WLR_RENDERER=pixman
-          printf 'output HEADLESS-1 resolution 1024x768\n' > "$XDG_RUNTIME_DIR/config"
-          sway -c "$XDG_RUNTIME_DIR/config" > "$XDG_RUNTIME_DIR/sway.log" 2>&1 &
-          for _ in $(seq 100); do compgen -G "$XDG_RUNTIME_DIR/wayland-[0-9]" > /dev/null && break; sleep 0.1; done
-          sock=$(compgen -G "$XDG_RUNTIME_DIR/wayland-[0-9]") || { cat "$XDG_RUNTIME_DIR/sway.log"; exit 1; }
-          export WAYLAND_DISPLAY=$(basename "$sock")
-          dbus-run-session -- cargo test --release --locked --test integration tray -- --ignored
+        run: tests/compositor/tray-container.sh --release --locked
 
   release:
     needs: [test, sway, tray]

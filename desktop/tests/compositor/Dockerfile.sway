@@ -1,6 +1,7 @@
 # F22: Sway ohne Bildschirm für den Fokus-Test (lokal). In CI läuft sway.sh direkt auf Ubuntu.
+# #276: auch für den Tray-Test (tray.sh): eigene D-Bus-Sitzung, busctl, virtuelle Tastatur (wtype)
 FROM fedora:44
-RUN dnf install -y --setopt=install_weak_deps=False sway foot dejavu-sans-mono-fonts libcap && dnf clean all \
+RUN dnf install -y --setopt=install_weak_deps=False sway foot dejavu-sans-mono-fonts libcap dbus-daemon systemd wtype && dnf clean all \
  # Echtzeit-Capability entfernen, sonst darf ein normaler Nutzer im Container sway nicht starten
  && setcap -r /usr/bin/sway
 RUN useradd -m tester
