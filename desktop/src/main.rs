@@ -653,6 +653,9 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
     if griffe.is_empty() {
         return Err("Keine Tastatur gefunden (Gruppe input?)".into());
     }
+    // Fenster im Fokus laut Watcher; bleibt leer, wenn es keinen gibt (GNOME/X11, --device)
+    let aktuelle_app: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
+    let fokus_beobachtet = o.geraete.is_empty() && tippkraft::fokus::erkennen(|k| std::env::var(k).ok().filter(|v| !v.is_empty())).is_some();
     let mut weitergabe = if o.trocken {
         None
     } else {
@@ -662,7 +665,13 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
     if o.geraete.is_empty() {
         let tx = tx.clone();
         // F22: Niri, Sway oder Hyprland, mit Neuverbindung
-        std::thread::spawn(move || tippkraft::fokus::dauerhaft(|app| drop(tx.send(Ereignis::Fokus(app)))));
+        let aktuell = aktuelle_app.clone();
+        std::thread::spawn(move || {
+            tippkraft::fokus::dauerhaft(|app| {
+                *aktuell.lock().unwrap() = app.clone();
+                drop(tx.send(Ereignis::Fokus(app)))
+            })
+        });
     }
     {
         let tx = tx.clone();
@@ -703,6 +712,7 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
     let mut gedrueckt: HashSet<KeyCode> = HashSet::new();
     let mut weitergegeben: HashSet<KeyCode> = HashSet::new();
     let mut zurueckgehalten: HashSet<KeyCode> = HashSet::new();
+    let mut popup_ziel: Option<String> = None;
     let mut letzte_pruefung = Instant::now();
     let mut verbindung = Verbindung::NichtAngemeldet;
     let mut update: Option<String> = None; // F21: neuere Version laut Server
@@ -887,6 +897,7 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                 if let Some(w) = &werte {
                     engine.merken(tippkraft::format::auswerten(&inhalt, w, &auto).variablen);
                 }
+                let werte_vorhanden = werte.is_some();
                 let (loeschen, aktionen) = match (werte, html) {
                     (Some(w), Some(h)) => (loeschen, tippkraft::engine::nach_popup_formatiert(&h, &inhalt, &w, &auto, gross)),
                     (Some(w), None) => (loeschen, nach_popup(&inhalt, &w, &auto, gross)),
@@ -896,8 +907,25 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                 if o.trocken {
                     println!("ersetzen loeschen={loeschen} {aktionen:?}");
                 } else {
-                    // Fokus muss erst ins ursprüngliche Fenster zurück. ponytail: feste Wartezeit statt Fokus-Ereignis abwarten
-                    std::thread::sleep(Duration::from_millis(200));
+                    // Fokus muss erst ins ursprüngliche Fenster zurück: auf den Watcher warten statt fest zu schlafen
+                    let start = std::time::Instant::now();
+                    let wahl = loop {
+                        let w = fokus_wahl(fokus_beobachtet, popup_ziel.as_deref(), aktuelle_app.lock().unwrap().as_deref(), start.elapsed());
+                        if w != Fokuswahl::Warten {
+                            break w;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    };
+                    if wahl == Fokuswahl::Ablage {
+                        // nie ins falsche Fenster tippen: Text in die Zwischenablage, dem Nutzer Bescheid geben
+                        let text: String = aktionen.iter().map(|a| match a { Aktion::Text(t) | Aktion::Html { text: t, .. } => t.as_str(), _ => "" }).collect();
+                        if !text.is_empty() && werte_vorhanden {
+                            let _ = ablage.setzen(&text);
+                        }
+                        benachrichtigen(&format!("tippkraft: {}", tr(T::FokusFehlt)));
+                        continue;
+                    }
+                    std::thread::sleep(if wahl == Fokuswahl::TippenNachRuhe { FOKUS_RUHE } else { Duration::from_millis(200) });
                     if let Err(e) = ausgeben(wl.as_mut(), sitzung, &state, weitergabe.as_mut(), ablage.as_mut(), loeschen, &aktionen, o.verzoegerung, &|| herzschlag.store(jetzt_ms(), Ordering::Relaxed)) {
                         eprintln!("tippkraft: Ausgabe fehlgeschlagen: {e}");
                     }
@@ -965,12 +993,13 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                 match entscheidung {
                     Entscheidung::Durchlassen => weiter(1),
                     Entscheidung::Popup { titel, loeschen, inhalt, html, gross, abbruch } => {
-                        if sofort { weiter(1) } else { zurueckgehalten.insert(key); }
+                        if sofort { durchtippen(&mut weiter, &mut zurueckgehalten, key) } else { zurueckgehalten.insert(key); }
                         let auto = engine.automatisch(&inhalt);
+                        popup_ziel = aktuelle_app.lock().unwrap().clone();
                         popup_starten(tx.clone(), titel, loeschen, inhalt, html, gross, abbruch, auto);
                     }
                     Entscheidung::Ersetzen { loeschen, aktionen } => {
-                        if sofort { weiter(1) } else { zurueckgehalten.insert(key); }
+                        if sofort { durchtippen(&mut weiter, &mut zurueckgehalten, key) } else { zurueckgehalten.insert(key); }
                         if o.trocken {
                             println!("ersetzen loeschen={loeschen} {aktionen:?}");
                         } else {
@@ -987,9 +1016,59 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
     }
 }
 
+const FOKUS_RUHE: Duration = Duration::from_millis(60);
+const FOKUS_GRENZE: Duration = Duration::from_secs(2);
+
+#[derive(Debug, PartialEq, Eq)]
+enum Fokuswahl {
+    Warten,
+    /// Fokus ist zurück: kurze Ruhezeit, dann tippen
+    TippenNachRuhe,
+    /// kein Watcher (GNOME/X11) oder Zielfenster unbekannt: feste Wartezeit wie bisher
+    TippenFallback,
+    /// Fokus kam nicht zurück: nicht tippen, Text in die Zwischenablage
+    Ablage,
+}
+
+fn fokus_wahl(beobachtet: bool, ziel: Option<&str>, jetzt: Option<&str>, vergangen: Duration) -> Fokuswahl {
+    match (beobachtet, ziel) {
+        (true, Some(z)) if jetzt == Some(z) => Fokuswahl::TippenNachRuhe,
+        (true, Some(_)) if vergangen >= FOKUS_GRENZE => Fokuswahl::Ablage,
+        (true, Some(_)) => Fokuswahl::Warten,
+        _ => Fokuswahl::TippenFallback,
+    }
+}
+
+/// Sofort-Kürzel: letzte Taste sofort ganz tippen (Druck + Loslassen) und die echte Freigabe später verschlucken.
+/// Sonst wartet das Loslassen, bis `ausgeben` fertig ist, und der Kernel verwirft den erneuten Druck dieser Taste.
+fn durchtippen(weiter: &mut impl FnMut(i32), zurueckgehalten: &mut HashSet<KeyCode>, key: KeyCode) {
+    weiter(1);
+    weiter(0);
+    zurueckgehalten.insert(key);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fokus_wahl_entscheidet_ueber_tippen() {
+        let s = Duration::from_millis;
+        assert_eq!(fokus_wahl(true, Some("mail"), Some("mail"), s(10)), Fokuswahl::TippenNachRuhe, "Fokus zurück");
+        assert_eq!(fokus_wahl(true, Some("mail"), Some("popup"), s(500)), Fokuswahl::Warten, "noch im Popup");
+        assert_eq!(fokus_wahl(true, Some("mail"), None, s(1999)), Fokuswahl::Warten);
+        assert_eq!(fokus_wahl(true, Some("mail"), Some("popup"), s(2000)), Fokuswahl::Ablage, "Zeitüberschreitung");
+        assert_eq!(fokus_wahl(false, None, None, s(0)), Fokuswahl::TippenFallback, "kein Watcher");
+        assert_eq!(fokus_wahl(true, None, Some("x"), s(0)), Fokuswahl::TippenFallback, "Ziel unbekannt");
+    }
+
+    #[test]
+    fn sofort_taste_wird_sofort_losgelassen_und_freigabe_verschluckt() {
+        let (mut ereignisse, mut zurueck) = (vec![], HashSet::new());
+        durchtippen(&mut |w| ereignisse.push(w), &mut zurueck, KeyCode::KEY_Y);
+        assert_eq!(ereignisse, [1, 0]);
+        assert!(zurueck.contains(&KeyCode::KEY_Y));
+    }
 
     #[test]
     fn paketinstallation_bleibt_in_usr() {
