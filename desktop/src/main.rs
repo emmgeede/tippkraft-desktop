@@ -1045,7 +1045,8 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                         Fokuswahl::TippenFallback => "fallback",
                         _ => "clipboard",
                     };
-                    protokoll!(Info, "focus_wait", result = ergebnis, waited_ms = start.elapsed().as_millis(), app = Wert::app(aktuelle_app.lock().unwrap().as_deref()));
+                    let app = aktuelle_app.lock().unwrap().clone();
+                    protokoll!(Info, "focus_wait", result = ergebnis, waited_ms = start.elapsed().as_millis(), app = Wert::app(app.as_deref()));
                     if wahl == Fokuswahl::Ablage {
                         // nie ins falsche Fenster tippen: Text in die Zwischenablage, dem Nutzer Bescheid geben
                         let text: String = aktionen.iter().map(|a| match a { Aktion::Text(t) | Aktion::Html { text: t, .. } => t.as_str(), _ => "" }).collect();
@@ -1128,7 +1129,8 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                 let sofort = matches!(eingabe, Some(Eingabe::Zeichen(_)));
                 let entscheidung = eingabe.map_or(Entscheidung::Durchlassen, |e| engine.eingabe(e));
                 if !matches!(entscheidung, Entscheidung::Durchlassen) {
-                    protokoll::entscheidung(&entscheidung, sofort, aktuelle_app.lock().unwrap().as_deref());
+                    let app = aktuelle_app.lock().unwrap().clone();
+                    protokoll::entscheidung(&entscheidung, sofort, app.as_deref());
                 }
                 match entscheidung {
                     Entscheidung::Durchlassen => weiter(1),
