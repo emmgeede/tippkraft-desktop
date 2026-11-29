@@ -1032,14 +1032,14 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                 } else {
                     // Fokus muss erst ins ursprüngliche Fenster zurück: auf den Watcher warten statt fest zu schlafen
                     let start = std::time::Instant::now();
-                    let wahl = loop {
-                        let w = fokus_wahl(fokus_beobachtet, popup_ziel.as_deref(), aktuelle_app.lock().unwrap().as_deref(), start.elapsed());
-                        if w != Fokuswahl::Warten {
-                            break w;
-                        }
-                        herzschlag.store(jetzt_ms(), Ordering::Relaxed); // Watchdog (2 s) darf während des Wartens nicht auslösen
-                        std::thread::sleep(FOKUS_SCHRITT);
-                    };
+                    let wahl = fokus_abwarten(
+                        fokus_beobachtet,
+                        popup_ziel.as_deref(),
+                        || aktuelle_app.lock().unwrap().clone(),
+                        || start.elapsed(),
+                        || herzschlag.store(jetzt_ms(), Ordering::Relaxed),
+                        std::thread::sleep,
+                    );
                     let ergebnis = match wahl {
                         Fokuswahl::TippenNachRuhe => "back",
                         Fokuswahl::TippenFallback => "fallback",
@@ -1182,6 +1182,19 @@ fn fokus_wahl(beobachtet: bool, ziel: Option<&str>, jetzt: Option<&str>, vergang
     }
 }
 
+/// Wartet, bis der Fokus ins Zielfenster zurück ist (#259). Uhr, Herzschlag und Schlafen kommen von außen,
+/// damit der Test die Schleife ohne echte Zeit durchläuft (#274). Pro Schritt Herzschlag: Watchdog (2 s) darf nicht auslösen.
+fn fokus_abwarten(beobachtet: bool, ziel: Option<&str>, jetzt: impl Fn() -> Option<String>, vergangen: impl Fn() -> Duration, herzschlag: impl Fn(), schlafen: impl Fn(Duration)) -> Fokuswahl {
+    loop {
+        let w = fokus_wahl(beobachtet, ziel, jetzt().as_deref(), vergangen());
+        if w != Fokuswahl::Warten {
+            return w;
+        }
+        herzschlag();
+        schlafen(FOKUS_SCHRITT);
+    }
+}
+
 /// Sofort-Kürzel: letzte Taste sofort ganz tippen (Druck + Loslassen) und die echte Freigabe später verschlucken.
 /// Sonst wartet das Loslassen, bis `ausgeben` fertig ist, und der Kernel verwirft den erneuten Druck dieser Taste.
 fn durchtippen(weiter: &mut impl FnMut(i32), zurueckgehalten: &mut HashSet<KeyCode>, key: KeyCode) {
@@ -1195,9 +1208,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fokus_warten_bleibt_unter_dem_watchdog() {
-        // Herzschlag kommt pro Warteschritt, dazu die 200 ms recv_timeout der Hauptschleife
-        assert!(FOKUS_SCHRITT + Duration::from_millis(200) < WATCHDOG);
+    fn fokus_warten_setzt_den_herzschlag_bis_zur_grenze() {
+        // Fokus kommt nie zurück: die Schleife wartet bis FOKUS_GRENZE (= WATCHDOG) in simulierter Zeit
+        use std::cell::{Cell, RefCell};
+        let uhr = Cell::new(Duration::ZERO);
+        let schlaege = RefCell::new(vec![Duration::ZERO]); // Herzschlag beim Start der Hauptschleife
+        let wahl = fokus_abwarten(true, Some("mail"), || Some("popup".into()), || uhr.get(), || schlaege.borrow_mut().push(uhr.get()), |d| uhr.set(uhr.get() + d));
+        assert_eq!(wahl, Fokuswahl::Ablage);
+        let mut schlaege = schlaege.into_inner();
+        schlaege.push(uhr.get()); // Ende des Wartens
+        let groesste_luecke = schlaege.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+        assert!(groesste_luecke < WATCHDOG, "Watchdog löst aus: {groesste_luecke:?} ohne Herzschlag");
+    }
+
+    #[test]
+    fn fokus_warten_endet_sobald_der_fokus_zurueck_ist() {
+        use std::cell::Cell;
+        let uhr = Cell::new(Duration::ZERO);
+        let wahl = fokus_abwarten(true, Some("mail"), || Some(if uhr.get() >= Duration::from_millis(100) { "mail" } else { "popup" }.into()), || uhr.get(), || {}, |d| uhr.set(uhr.get() + d));
+        assert_eq!((wahl, uhr.get()), (Fokuswahl::TippenNachRuhe, Duration::from_millis(100)));
     }
 
     #[test]
