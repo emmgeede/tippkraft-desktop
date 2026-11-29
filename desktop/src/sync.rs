@@ -149,15 +149,30 @@ pub fn konto_entfernen(pfade: &Pfade, i: usize) -> Result<Zugang, String> {
     Ok(weg)
 }
 
-/// Schreibt atomar (temporäre Datei + rename), Datei 0600, Ordner 0700
+/// Schreibt atomar (temporäre Datei + rename), Datei 0600, Ordner 0700 (der Ordner `tippkraft` auch, wenn er schon mit 0755 existiert).
+/// Die temporäre Datei hat einen eigenen Namen und entsteht mit `create_new` (O_EXCL folgt keinem Symlink);
+/// bei einem Fehler wird sie gelöscht. `sync_all`, damit nach einem Absturz kein leeres zugang.json bleibt.
 pub fn privat_schreiben(pfad: &Path, inhalt: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    static ZAEHLER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = pfad.parent().unwrap_or(Path::new("."));
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    let tmp = pfad.with_extension("tmp");
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-    f.write_all(inhalt)?;
-    f.sync_all()?;
-    std::fs::rename(tmp, pfad)
+    // Nur den eigenen Ordner nachziehen, nie z. B. den Ordner hinter `--state ~/stand.json`
+    if dir.file_name().is_some_and(|n| n == "tippkraft") {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let name = pfad.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.{}.{}.tmp", std::process::id(), ZAEHLER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let r = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(inhalt)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, pfad)
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
 }
 
 /// Normalisiert die Server-URL. http nur für localhost, sonst ginge der Token unverschlüsselt übers Netz.
@@ -572,6 +587,30 @@ mod tests {
         assert_eq!(std::fs::metadata(&datei).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(datei.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn vorhandener_ordner_wird_0700_und_keine_reste_263() {
+        use std::os::unix::fs::PermissionsExt;
+        let basis = std::env::temp_dir().join(format!("tippkraft-perm-alt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&basis);
+        let dir = basis.join("tippkraft");
+        // wie der Tastenkürzel-Merker in main.rs: Ordner entsteht vorher mit 0755
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&basis, std::fs::Permissions::from_mode(0o755)).unwrap();
+        privat_schreiben(&dir.join("einstellungen.json"), b"{}").unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        // Fehlerfall: Ziel ist ein Ordner, rename scheitert. Die temporäre Datei darf nicht liegen bleiben.
+        std::fs::create_dir(dir.join("ordner.json")).unwrap();
+        assert!(privat_schreiben(&dir.join("ordner.json"), b"{}").is_err());
+        let mut namen: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        namen.sort();
+        assert_eq!(namen, ["einstellungen.json", "ordner.json"]);
+        // fremder Ordner (z. B. hinter --state) bleibt, wie er ist
+        privat_schreiben(&basis.join("stand.json"), b"{}").unwrap();
+        assert_eq!(std::fs::metadata(&basis).unwrap().permissions().mode() & 0o777, 0o755);
+        let _ = std::fs::remove_dir_all(basis);
     }
 
     #[test]
