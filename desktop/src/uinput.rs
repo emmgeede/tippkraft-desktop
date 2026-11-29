@@ -325,6 +325,8 @@ pub trait Zwischenablage {
 
 /// #262: Gesamtzeit fürs Sichern der alten Zwischenablage (alle Formate, beide Auswahlen).
 /// Gehört sie einer hängenden App, wartet sonst jedes Format bis zu 500 ms.
+/// ponytail: Verbraucht die Zwischenablage die ganze Frist, bleibt für die Auswahl (PRIMARY, Mittelklick) nichts;
+/// sie ist nach dem Einfügen dann leer. Eigene Frist je Auswahl, falls das stört.
 pub const SICHERN_MAX: std::time::Duration = std::time::Duration::from_millis(1000);
 
 /// #262: Auf die Antwort des Ablage-Threads warten und dabei alle 100 ms den Herzschlag setzen,

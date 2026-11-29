@@ -171,26 +171,28 @@ fn lesen(conn: &Connection, queue: &mut EventQueue<Zustand>, z: &mut Zustand, o:
         let _ = conn.flush();
         let mut datei = std::fs::File::from(r);
         let _ = rustix::fs::fcntl_setfl(&datei, rustix::fs::OFlags::NONBLOCK);
-        let mut daten = vec![];
-        let mut puffer = [0u8; 65536];
         let ende = (std::time::Instant::now() + Duration::from_millis(500)).min(bis);
-        loop {
-            match datei.read(&mut puffer) {
-                Ok(0) => break,
-                Ok(n) if daten.len() + n <= MAX_FORMAT => daten.extend_from_slice(&puffer[..n]),
-                Ok(_) => {
-                    daten.clear();
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < ende => pumpen(conn, queue, z, 5),
-                Err(_) => break,
-            }
-        }
-        if !daten.is_empty() {
+        if let Some(daten) = format_lesen(&mut datei, ende, || pumpen(conn, queue, z, 5)) {
             out.push((m, daten));
         }
     }
     out
+}
+
+/// Ein Format bis zum Ende (EOF) lesen. Abgebrochen (Frist, Fehler, zu groß) oder leer: `None`,
+/// damit nie ein halbes Bild oder halber Text zurückgestellt wird (#262).
+fn format_lesen(datei: &mut impl Read, ende: std::time::Instant, mut warten: impl FnMut()) -> Option<Vec<u8>> {
+    let mut daten = vec![];
+    let mut puffer = [0u8; 65536];
+    loop {
+        match datei.read(&mut puffer) {
+            Ok(0) => return Some(daten).filter(|d| !d.is_empty()),
+            Ok(n) if daten.len() + n <= MAX_FORMAT => daten.extend_from_slice(&puffer[..n]),
+            Ok(_) => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < ende => warten(),
+            Err(_) => return None,
+        }
+    }
 }
 
 fn pumpen(conn: &Connection, queue: &mut EventQueue<Zustand>, z: &mut Zustand, ms: i64) {
@@ -263,5 +265,36 @@ impl Dispatch<ExtDataControlSourceV1, ()> for Zustand {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Liefert erst `teile`, danach WouldBlock (App hängt) oder EOF
+    struct Quelle {
+        teile: Vec<&'static [u8]>,
+        haengt: bool,
+    }
+    impl Read for Quelle {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.teile.is_empty() {
+                return if self.haengt { Err(std::io::ErrorKind::WouldBlock.into()) } else { Ok(0) };
+            }
+            let t = self.teile.remove(0);
+            buf[..t.len()].copy_from_slice(t);
+            Ok(t.len())
+        }
+    }
+
+    #[test]
+    fn abgebrochenes_format_wird_nicht_gesichert_262() {
+        let bald = std::time::Instant::now() + Duration::from_millis(30);
+        let halb = format_lesen(&mut Quelle { teile: vec![b"PNG halb"], haengt: true }, bald, || std::thread::sleep(Duration::from_millis(5)));
+        assert_eq!(halb, None, "Frist mitten im Format: nichts sichern");
+        let ganz = format_lesen(&mut Quelle { teile: vec![b"ganz", b"er Text"], haengt: false }, bald, || {});
+        assert_eq!(ganz.as_deref(), Some(&b"ganzer Text"[..]));
+        assert_eq!(format_lesen(&mut Quelle { teile: vec![], haengt: false }, bald, || {}), None, "leer");
     }
 }
