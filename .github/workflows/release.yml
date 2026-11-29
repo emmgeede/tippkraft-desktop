@@ -71,7 +71,7 @@ jobs:
           dbus-run-session -- cargo test --release --locked --test integration tray -- --ignored
 
   release:
-    needs: [test, sway]
+    needs: [test, sway, tray]
     # Tag-Push oder neue Version in Cargo.toml auf main: dann legt der Workflow Tag und Release selbst an
     if: github.event_name == 'push'
     # ältere glibc, damit die Binärdatei auf verbreiteten Distributionen läuft
