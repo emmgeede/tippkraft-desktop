@@ -56,11 +56,11 @@ pub fn dauerhaft(mut melden: impl FnMut(Option<String>)) {
     };
     let mut gemeldet = false;
     loop {
-        if let Err(e) = beobachten(&q, &mut melden) {
-            if !gemeldet {
-                crate::protokoll!(Warnung, "focus_watcher_error", error = crate::protokoll::Wert::fehler(&e), retry_s = 5u32);
-                gemeldet = true;
-            }
+        if let Err(e) = beobachten(&q, &mut melden)
+            && !gemeldet
+        {
+            crate::protokoll!(Warnung, "focus_watcher_error", error = crate::protokoll::Wert::fehler(&e), retry_s = 5u32);
+            gemeldet = true;
         }
         std::thread::sleep(Duration::from_secs(5));
     }

@@ -78,10 +78,10 @@ pub fn beobachten(melden: &mut dyn FnMut(Option<String>)) -> Result<(), String> 
             }
             // bis zur nächsten Änderung des aktiven Fensters warten
             loop {
-                if let Event::PropertyNotify(e) = c.wait_for_event()? {
-                    if e.atom == aktiv {
-                        break;
-                    }
+                if let Event::PropertyNotify(e) = c.wait_for_event()?
+                    && e.atom == aktiv
+                {
+                    break;
                 }
             }
         }
@@ -308,7 +308,7 @@ impl Ablage {
         }
         let Some((_, liste)) = self.abholen(s, self.targets, bis) else { return vec![] };
         let auslassen = ["TARGETS", "MULTIPLE", "TIMESTAMP", "SAVE_TARGETS", "DELETE", "INSERT_SELECTION", "INSERT_PROPERTY"].map(|n| atom(&self.c, n).unwrap_or(NONE));
-        let ziele: Vec<Atom> = liste.chunks_exact(4).map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]])).filter(|t| !auslassen.contains(t)).collect();
+        let ziele: Vec<Atom> = liste.as_chunks::<4>().0.iter().map(|b| u32::from_ne_bytes(*b)).filter(|t| !auslassen.contains(t)).collect();
         let mut out = vec![];
         for t in ziele {
             if Instant::now() >= bis {
