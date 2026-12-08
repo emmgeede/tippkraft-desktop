@@ -86,10 +86,10 @@ pub fn beobachten(pfad: &str, melden: &mut dyn FnMut(Option<String>)) -> Result<
     loop {
         let (typ, v) = lesen(&mut s)?;
         // Ereignisse haben das oberste Bit gesetzt, sonst ist es die Antwort auf SUBSCRIBE
-        if typ & 0x8000_0000 != 0 {
-            if let Some(app) = fokus.ereignis(&v) {
-                melden(app);
-            }
+        if typ & 0x8000_0000 != 0
+            && let Some(app) = fokus.ereignis(&v)
+        {
+            melden(app);
         }
     }
 }

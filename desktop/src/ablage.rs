@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::AsFd;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
@@ -254,7 +254,7 @@ impl Dispatch<ExtDataControlSourceV1, ()> for Zustand {
         match e {
             source::Event::Send { mime_type, fd } => {
                 if let Some((_, daten)) = z.liefern.get(&q.id()).and_then(|i| i.iter().find(|(m, _)| *m == mime_type)) {
-                    let mut f = std::fs::File::from(OwnedFd::from(fd));
+                    let mut f = std::fs::File::from(fd);
                     let _ = f.write_all(daten);
                     z.abgeholt += 1;
                 }

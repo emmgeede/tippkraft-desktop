@@ -38,10 +38,9 @@ impl Fokus {
             if self.aktiv == Some(id) {
                 self.aktiv = None;
             }
-        } else if let Some(f) = e.get("WindowFocusChanged") {
-            self.aktiv = f["id"].as_u64();
         } else {
-            return None;
+            let f = e.get("WindowFocusChanged")?;
+            self.aktiv = f["id"].as_u64();
         }
         (self.aktiv != vorher).then(|| self.aktiv.and_then(|id| self.fenster.get(&id).cloned().flatten()))
     }
