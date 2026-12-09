@@ -22,7 +22,8 @@ use tippkraft::{protokoll, steuerung, wayland};
 use xkbcommon::xkb;
 
 // Unter hoher Systemlast (parallele Builds) blieb die Hauptschleife über 2 s ohne Herzschlag, ohne zu hängen
-const WATCHDOG: Duration = Duration::from_secs(10);
+// Länger nicht: Bei einem echten Hänger hilft der Notausschalter nicht, die Tastatur ist so lange tot
+const WATCHDOG: Duration = Duration::from_secs(5);
 /// Hängt die Hauptschleife, wenn ihr Herzschlag so alt ist?
 fn haengt(alter_ms: u64) -> bool {
     alter_ms > WATCHDOG.as_millis() as u64
@@ -1225,9 +1226,9 @@ mod tests {
 
     #[test]
     fn watchdog_haelt_lastspitzen_aus() {
-        // unter Last gemessen: mehrere Sekunden ohne Herzschlag, ohne dass die Schleife hing
-        assert!(!haengt(5_000));
-        assert!(haengt(10_001));
+        // unter Last gemessen: über 2 s ohne Herzschlag, ohne dass die Schleife hing
+        assert!(!haengt(4_000));
+        assert!(haengt(WATCHDOG.as_millis() as u64 + 1));
     }
 
     #[test]
