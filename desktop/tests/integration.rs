@@ -154,7 +154,7 @@ fn notausschalter_beendet_ac17() {
 fn watchdog_beendet_bei_haenger_ac18() {
     let mut l = starten("watchdog", &[("TIPPKRAFT_TEST_HAENGEN", "1")]);
     druecken(&mut l, KeyCode::KEY_A, 1);
-    assert_eq!(exit_innerhalb(&mut l, Duration::from_secs(4)), Some(3));
+    assert_eq!(exit_innerhalb(&mut l, Duration::from_secs(13)), Some(3));
     druecken(&mut l, KeyCode::KEY_A, 0);
 }
 

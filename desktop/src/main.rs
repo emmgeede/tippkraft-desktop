@@ -21,7 +21,12 @@ use tippkraft::protokoll::Wert;
 use tippkraft::{protokoll, steuerung, wayland};
 use xkbcommon::xkb;
 
-const WATCHDOG: Duration = Duration::from_secs(2);
+// Unter hoher Systemlast (parallele Builds) blieb die Hauptschleife über 2 s ohne Herzschlag, ohne zu hängen
+const WATCHDOG: Duration = Duration::from_secs(10);
+/// Hängt die Hauptschleife, wenn ihr Herzschlag so alt ist?
+fn haengt(alter_ms: u64) -> bool {
+    alter_ms > WATCHDOG.as_millis() as u64
+}
 const WEITERGABE_NAME: &str = "tippkraft-weitergabe";
 
 enum Ereignis {
@@ -799,7 +804,7 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
         let herzschlag = herzschlag.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_millis(250));
-            if jetzt_ms().saturating_sub(herzschlag.load(Ordering::Relaxed)) > WATCHDOG.as_millis() as u64 {
+            if haengt(jetzt_ms().saturating_sub(herzschlag.load(Ordering::Relaxed))) {
                 protokoll!(Fehler, "watchdog_exit", stalled_ms = jetzt_ms().saturating_sub(herzschlag.load(Ordering::Relaxed)));
                 protokoll::leeren();
                 std::process::exit(3);
@@ -1083,7 +1088,7 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
             Ereignis::Taste { key, wert } => (key, wert),
         };
         if test_haengen {
-            std::thread::sleep(Duration::from_secs(10));
+            std::thread::sleep(Duration::from_secs(30));
         }
         let kc = xkb::Keycode::new(key.code() as u32 + 8);
         // Während der Pause kommen die Tasten ohnehin beim Compositor an: nur mitzählen, nichts weitergeben
@@ -1219,8 +1224,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn watchdog_haelt_lastspitzen_aus() {
+        // unter Last gemessen: mehrere Sekunden ohne Herzschlag, ohne dass die Schleife hing
+        assert!(!haengt(5_000));
+        assert!(haengt(10_001));
+    }
+
+    #[test]
     fn fokus_warten_setzt_den_herzschlag_bis_zur_grenze() {
-        // Fokus kommt nie zurück: die Schleife wartet bis FOKUS_GRENZE (= WATCHDOG) in simulierter Zeit
+        // Fokus kommt nie zurück: die Schleife wartet bis FOKUS_GRENZE in simulierter Zeit
         use std::cell::{Cell, RefCell};
         let uhr = Cell::new(Duration::ZERO);
         let schlaege = RefCell::new(vec![Duration::ZERO]); // Herzschlag beim Start der Hauptschleife
