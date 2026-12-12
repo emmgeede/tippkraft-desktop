@@ -746,7 +746,7 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
     // außer sie hat sich über Native Messaging gemeldet (Desktop-Vorrang).
     let heim = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let mut browser_aktiv = tippkraft::browser::mit_erweiterung(&heim);
-    let mut browser_meldungen: std::collections::HashMap<&'static str, Instant> = Default::default();
+    let mut browser_meldungen: std::collections::HashMap<&'static str, tippkraft::browser::Zeit> = Default::default();
     let mut nachgegeben = browser_aktiv.clone();
     engine.browser(nachgegeben.clone());
     let mut browser_pruefung = Instant::now();
@@ -936,7 +936,7 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
 
         let ereignis = rx.recv_timeout(Duration::from_millis(200));
         // erst nach dem Empfang, damit jede Taste nach dem Stand zu ihrem Zeitpunkt entschieden wird
-        let neu = tippkraft::browser::nachgeben(&browser_aktiv, &browser_meldungen, Instant::now());
+        let neu = tippkraft::browser::nachgeben(&browser_aktiv, &browser_meldungen, tippkraft::browser::jetzt());
         if neu != nachgegeben {
             for f in tippkraft::browser::FAMILIEN {
                 let in_familie = |l: &[String]| l.iter().any(|a| tippkraft::browser::familie(a) == Some(*f));
@@ -984,7 +984,7 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                 let da = verbindung == Verbindung::Verbunden && stand_zeit.is_some() && eingang.elapsed() < Duration::from_millis(900);
                 if let Some(f) = familie {
                     if da {
-                        tippkraft::browser::melden(&mut browser_meldungen, f, Instant::now());
+                        tippkraft::browser::melden(&mut browser_meldungen, f, tippkraft::browser::jetzt());
                     } else {
                         browser_meldungen.remove(f);
                     }

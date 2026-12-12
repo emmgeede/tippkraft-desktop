@@ -118,8 +118,12 @@ impl Engine {
     pub fn browser(&mut self, apps: Vec<String>) {
         if apps != self.browser {
             self.browser = apps;
-            self.reset();
+            let vorher = self.ausgeschlossen;
             self.pruefen();
+            // ein halb getipptes Kürzel in einem anderen Fenster geht sonst bei jeder Listenänderung verloren
+            if self.ausgeschlossen != vorher {
+                self.reset();
+            }
         }
     }
 
@@ -558,6 +562,15 @@ mod tests {
         assert_eq!(tippe(&mut e, "mfg ").last(), Some(&Durchlassen), "Erweiterung übernimmt, während das Browserfenster den Fokus hat");
         e.browser(vec![]);
         assert_ne!(tippe(&mut e, "mfg ").last(), Some(&Durchlassen), "Desktop übernimmt, während das Browserfenster den Fokus hat");
+    }
+
+    #[test]
+    fn browserwechsel_in_anderem_fenster_behaelt_den_puffer() {
+        let mut e = engine(vec![b("mfg", "x", Ausloeser::Leertaste)]);
+        e.fokus(Some("kitty"));
+        tippe(&mut e, "mf");
+        e.browser(vec!["firefox".into()]);
+        assert_ne!(tippe(&mut e, "g ").last(), Some(&Durchlassen), "Kürzel in kitty bleibt gültig");
     }
 
     #[test]

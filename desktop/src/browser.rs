@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// ID der Firefox-Erweiterung (browser/manifest.json, browser_specific_settings.gecko.id)
 const FIREFOX_ID: &str = "browser@tippkraft.com";
@@ -36,6 +36,15 @@ pub const VERZUG: Duration = Duration::from_secs(2);
 /// So lange gilt eine Meldung; die Erweiterung übernimmt nach Fehlern erst 5 s später wieder.
 pub const GUELTIG: Duration = Duration::from_secs(150);
 const MAX_NACHRICHT: usize = 256;
+
+/// Zeit seit dem Start des Rechners inklusive Ruhezustand (CLOCK_BOOTTIME), wie `Date.now()` der Erweiterung;
+/// `Instant` stünde im Ruhezustand still, dann gäbe es nach dem Aufwachen doppelten Text.
+pub type Zeit = Duration;
+
+pub fn jetzt() -> Zeit {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
 
 fn unterordner(p: &Path) -> Vec<PathBuf> {
     fs::read_dir(p).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default()
@@ -109,10 +118,10 @@ pub fn familie_name(name: &str) -> Option<&'static str> {
 /// App-IDs, in denen der Desktop sich heraushält: alle Browser mit aktiver Erweiterung,
 /// außer Familien, deren letzte Meldung mindestens `VERZUG` und weniger als `GUELTIG` alt ist.
 /// Genau bei `GUELTIG` übernimmt eine Erweiterung, die seit ihrer Zusage nichts mehr gehört hat, schon wieder.
-pub fn nachgeben(aktiv: &[String], meldungen: &HashMap<&'static str, Instant>, jetzt: Instant) -> Vec<String> {
+pub fn nachgeben(aktiv: &[String], meldungen: &HashMap<&'static str, Zeit>, jetzt: Zeit) -> Vec<String> {
     let vorrang = |app: &str| {
         familie(app).and_then(|f| meldungen.get(f)).is_some_and(|m| {
-            let alter = jetzt.saturating_duration_since(*m);
+            let alter = jetzt.saturating_sub(*m);
             (VERZUG..GUELTIG).contains(&alter)
         })
     };
@@ -121,9 +130,9 @@ pub fn nachgeben(aktiv: &[String], meldungen: &HashMap<&'static str, Instant>, j
 
 /// Meldung eintragen. Eine laufende Übernahme bleibt bestehen und gilt ab jetzt weitere `GUELTIG - VERZUG`;
 /// sonst beginnt der Verzug, und ein Auffrischen während des Verzugs verschiebt ihn nicht.
-pub fn melden(meldungen: &mut HashMap<&'static str, Instant>, familie: &'static str, jetzt: Instant) {
+pub fn melden(meldungen: &mut HashMap<&'static str, Zeit>, familie: &'static str, jetzt: Zeit) {
     let neu = match meldungen.get(familie) {
-        Some(m) if jetzt.saturating_duration_since(*m) < GUELTIG => (*m).max(jetzt.checked_sub(VERZUG).unwrap_or(jetzt)),
+        Some(m) if jetzt.saturating_sub(*m) < GUELTIG => (*m).max(jetzt.saturating_sub(VERZUG)),
         _ => jetzt,
     };
     meldungen.insert(familie, neu);
@@ -171,6 +180,11 @@ pub fn host(ein: &mut impl Read, aus: &mut impl Write, dienst: impl FnOnce(&str)
 /// Host-Manifeste (Ziel, Inhalt) für jeden vorhandenen Browser-Ordner; keine System- und keine Sandbox-Ordner,
 /// weil der Dienst als Nutzer schreibt und der Host aus Flatpak und Snap heraus nicht startbar wäre.
 pub fn manifeste(home: &Path, config: &Path, exe: &Path) -> Vec<(&'static str, PathBuf, String)> {
+    // serde_json würde bei einem Pfad ohne UTF-8 abstürzen; ohne Pfad gibt es kein brauchbares Manifest
+    let Some(exe) = exe.to_str() else {
+        crate::protokoll!(Warnung, "nm_manifest_failed", browser = "all");
+        return vec![];
+    };
     let inhalt = |schluessel: &str, wert: String| {
         let mut m = serde_json::json!({"name": HOST, "description": "tippkraft desktop app", "path": exe, "type": "stdio"});
         m[schluessel] = serde_json::json!([wert]);
@@ -281,13 +295,37 @@ mod tests {
     }
 
     #[test]
+    fn uhr_zaehlt_wie_der_ruhezustand() {
+        let uptime: f64 = fs::read_to_string("/proc/uptime").unwrap().split_whitespace().next().unwrap().parse().unwrap();
+        assert!((jetzt().as_secs_f64() - uptime).abs() < 2.0, "CLOCK_BOOTTIME wie /proc/uptime");
+    }
+
+    #[test]
+    fn uhrensprung_im_ruhezustand_beendet_die_meldung() {
+        let t0 = jetzt();
+        let m = HashMap::from([("firefox", t0)]);
+        assert!(nachgeben(&firefox(), &m, t0 + sek(30.0)).is_empty());
+        assert!(!nachgeben(&firefox(), &m, t0 + sek(30.0) + sek(600.0)).is_empty(), "nach 10 min Ruhezustand ersetzt der Desktop");
+    }
+
+    #[test]
+    fn programmpfad_ohne_utf8_ueberspringt_die_manifeste() {
+        use std::os::unix::ffi::OsStrExt;
+        let h = heim("utf8");
+        fs::create_dir_all(h.join(".mozilla")).unwrap();
+        let exe = Path::new(std::ffi::OsStr::from_bytes(b"/opt/t\xff/tippkraft"));
+        assert!(manifeste(&h, &h.join(".config"), exe).is_empty());
+        assert!(!manifeste(&h, &h.join(".config"), Path::new("/opt/tippkraft")).is_empty());
+    }
+
+    #[test]
     fn werte_wie_in_der_spec() {
         assert_eq!((VERZUG, GUELTIG), (sek(2.0), sek(150.0)));
     }
 
     #[test]
     fn nachgeben_an_den_grenzen() {
-        let t0 = Instant::now();
+        let t0 = Duration::ZERO;
         let m = HashMap::from([("firefox", t0)]);
         let ersetzt = |alter: f64| nachgeben(&firefox(), &m, t0 + sek(alter)).is_empty();
         assert!(!ersetzt(0.0) && !ersetzt(1.9), "erst 2 s nach der Meldung");
@@ -298,7 +336,7 @@ mod tests {
 
     #[test]
     fn nachgeben_pro_familie() {
-        let t0 = Instant::now();
+        let t0 = Duration::ZERO;
         let aktiv: Vec<String> = ["firefox", "google-chrome", "chromium", "brave-browser"].map(String::from).to_vec();
         let m = HashMap::from([("chrome", t0)]);
         assert_eq!(nachgeben(&aktiv, &m, t0 + sek(10.0)), ["firefox", "brave-browser"], "Chrome und Chromium teilen sich die Meldung");
@@ -384,7 +422,7 @@ mod tests {
 
     #[test]
     fn auffrischen_ohne_luecke() {
-        let t0 = Instant::now();
+        let t0 = Duration::ZERO;
         let mut m = HashMap::new();
         melden(&mut m, "firefox", t0);
         melden(&mut m, "firefox", t0 + sek(1.0));
@@ -407,8 +445,8 @@ mod tests {
         Fehler,
     }
 
-    fn erweiterung_ersetzt(letzte: Antwort, zusage: Option<Instant>, jetzt: Instant) -> bool {
-        let alter = zusage.and_then(|z| jetzt.checked_duration_since(z));
+    fn erweiterung_ersetzt(letzte: Antwort, zusage: Option<Zeit>, jetzt: Zeit) -> bool {
+        let alter = zusage.and_then(|z| jetzt.checked_sub(z));
         let raus = match letzte {
             Antwort::Zusage => alter.is_some_and(|a| a < sek(150.0)),
             Antwort::Fehler => alter.is_some_and(|a| a < sek(155.0)),
@@ -428,10 +466,10 @@ mod tests {
 
     #[derive(Clone)]
     struct Zustand {
-        jetzt: Instant,
-        meldungen: HashMap<&'static str, Instant>,
+        jetzt: Zeit,
+        meldungen: HashMap<&'static str, Zeit>,
         letzte: Antwort,
-        zusage: Option<Instant>,
+        zusage: Option<Zeit>,
     }
 
     const SPRUNG: Duration = Duration::from_secs(61);
@@ -461,7 +499,7 @@ mod tests {
     type Schluessel = (Option<u128>, Option<u128>, Antwort, usize);
 
     fn alle_folgen(z: Zustand, folge: &mut Vec<Ereignis>, tiefe: usize, gesehen: &mut std::collections::HashSet<Schluessel>) {
-        let rel = |t: Option<&Instant>| t.map(|t| z.jetzt.duration_since(*t).as_millis().min(300_000));
+        let rel = |t: Option<&Zeit>| t.map(|t| (z.jetzt - *t).as_millis().min(300_000));
         if folge.len() == tiefe || !gesehen.insert((rel(z.meldungen.get("firefox")), rel(z.zusage.as_ref()), z.letzte, tiefe - folge.len())) {
             return;
         }
@@ -490,7 +528,7 @@ mod tests {
 
     #[test]
     fn nie_doppelt_ueber_alle_folgen_aus_zehn_schritten() {
-        let start = Zustand { jetzt: Instant::now() + sek(1000.0), meldungen: HashMap::new(), letzte: Antwort::Keine, zusage: None };
+        let start = Zustand { jetzt: sek(1000.0), meldungen: HashMap::new(), letzte: Antwort::Keine, zusage: None };
         alle_folgen(start, &mut vec![], 10, &mut Default::default());
     }
 }
