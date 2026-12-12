@@ -8,8 +8,14 @@ use std::time::Duration;
 
 /// Befehl an den Daemon schicken, Antwort zurückgeben. `None`, wenn kein Daemon antwortet.
 pub fn senden(socket: &Path, befehl: &str) -> Option<String> {
+    senden_binnen(socket, befehl, Duration::from_secs(3))
+}
+
+/// Wie `senden`, mit eigener Zeitgrenze fürs Schreiben und für die Antwort.
+pub fn senden_binnen(socket: &Path, befehl: &str, zeit: Duration) -> Option<String> {
     let mut s = UnixStream::connect(socket).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+    s.set_read_timeout(Some(zeit)).ok()?;
+    s.set_write_timeout(Some(zeit)).ok()?;
     s.write_all(format!("{befehl}\n").as_bytes()).ok()?;
     let mut antwort = String::new();
     BufReader::new(s).read_line(&mut antwort).ok()?;

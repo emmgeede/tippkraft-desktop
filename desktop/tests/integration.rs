@@ -906,3 +906,54 @@ fn protokoll_leer_und_hilfe_260() {
     let (_, hilfe) = cli(&u, &["logs", "--help"]);
     assert!(hilfe.contains("~/.local/state/tippkraft/") && hilfe.contains("Zwischenablage"), "{hilfe}");
 }
+
+/// Host-Modus wie vom Browser gestartet, gegen einen gefälschten Steuer-Socket
+#[test]
+fn native_host_fragt_den_dienst_und_antwortet_nur_ja_oder_nein() {
+    use std::io::Write;
+    use std::os::unix::net::UnixListener;
+    let rahmen = |n: &[u8]| [&(n.len() as u32).to_ne_bytes()[..], n].concat();
+    let anfrage = rahmen(br#"{"v":1,"browser":"firefox"}"#);
+    for (fall, antwort, erwartet) in [("ja", Some("ja\n"), true), ("nein", Some("nein\n"), false), ("stumm", None, false), ("haengt", Some(""), false), ("ohne", None, false)] {
+        let u = umgebung(&format!("nm-{fall}"));
+        let lauf = std::path::PathBuf::from(&u.iter().find(|(k, _)| k == "XDG_RUNTIME_DIR").unwrap().1);
+        let befehl = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        if fall != "ohne" {
+            let l = UnixListener::bind(lauf.join("tippkraft.sock")).unwrap();
+            let befehl = befehl.clone();
+            std::thread::spawn(move || {
+                let mut s = l.incoming().next().unwrap().unwrap();
+                let mut zeile = String::new();
+                BufReader::new(&s).read_line(&mut zeile).unwrap();
+                *befehl.lock().unwrap() = zeile;
+                match antwort {
+                    Some("") => std::thread::sleep(Duration::from_secs(3)),
+                    Some(a) => drop(s.write_all(a.as_bytes())),
+                    None => {}
+                }
+            });
+        }
+        let start = Instant::now();
+        let mut kind = Command::new(env!("CARGO_BIN_EXE_tippkraft"))
+            .args(["/pfad/com.tippkraft.desktop.json", "browser@tippkraft.com"])
+            .envs(u.iter().map(|(a, b)| (a, b)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        kind.stdin.as_mut().unwrap().write_all(&anfrage).unwrap();
+        let out = kind.wait_with_output().unwrap();
+        assert_eq!(out.stdout, rahmen(format!(r#"{{"v":1,"desktop":{erwartet}}}"#).as_bytes()), "{fall}");
+        assert!(start.elapsed() < Duration::from_secs(3), "{fall}: Host wartet höchstens 1 s auf den Dienst");
+        if fall != "ohne" {
+            assert_eq!(*befehl.lock().unwrap(), "browser-da firefox\n", "{fall}");
+        }
+    }
+    // stdin bleibt offen, ohne dass etwas kommt: nach 5 s ist Schluss
+    let u = umgebung("nm-offen");
+    let start = Instant::now();
+    let mut kind = Command::new(env!("CARGO_BIN_EXE_tippkraft")).args(["native-host"]).envs(u.iter().map(|(a, b)| (a, b))).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let _stdin = kind.stdin.take();
+    assert!(warten_bis(Duration::from_secs(8), || kind.try_wait().unwrap().is_some()), "Host beendet sich nicht");
+    assert!(start.elapsed() >= Duration::from_secs(5) - Duration::from_millis(100));
+}
