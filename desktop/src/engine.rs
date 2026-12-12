@@ -67,6 +67,7 @@ pub struct Engine {
     puffer: Puffer,
     letzte: Option<Rueckgaengig>,
     ausgeschlossen: bool,
+    app: Option<String>,
     festes_datum: Option<String>,
     /// Nur für Tests: fester Zeitpunkt für {{=date:FORMAT}}
     festes_jetzt: Option<String>,
@@ -87,7 +88,7 @@ impl std::fmt::Debug for Variablen {
 
 impl Engine {
     pub fn new(stand: Stand) -> Self {
-        let mut e = Engine { bausteine: vec![], ausschluesse: vec![], browser: vec![], puffer: Puffer::default(), letzte: None, ausgeschlossen: false, festes_datum: None, festes_jetzt: None, feste_zwischenablage: None, variablen: Default::default() };
+        let mut e = Engine { bausteine: vec![], ausschluesse: vec![], browser: vec![], puffer: Puffer::default(), letzte: None, ausgeschlossen: false, app: None, festes_datum: None, festes_jetzt: None, feste_zwischenablage: None, variablen: Default::default() };
         e.stand(stand);
         e
     }
@@ -104,15 +105,22 @@ impl Engine {
     /// Fokus auf ein anderes Fenster: Puffer verwerfen, Ausschlussliste prüfen
     pub fn fokus(&mut self, app_id: Option<&str>) {
         self.reset();
-        self.ausgeschlossen = app_id.is_some_and(|a| {
-            let a = a.to_lowercase();
-            a == POPUP_APP_ID || a == UEBERSICHT_APP_ID || self.ausschluesse.contains(&a) || self.browser.contains(&a)
-        });
+        self.app = app_id.map(str::to_lowercase);
+        self.pruefen();
     }
 
-    /// Browser, in denen die Erweiterung ersetzt (App-IDs klein geschrieben). Wirkt ab dem nächsten Fokuswechsel.
+    fn pruefen(&mut self) {
+        self.ausgeschlossen = self.app.as_ref().is_some_and(|a| *a == POPUP_APP_ID || *a == UEBERSICHT_APP_ID || self.ausschluesse.contains(a) || self.browser.contains(a));
+    }
+
+    /// Browser, in denen die Erweiterung ersetzt (App-IDs klein geschrieben).
+    /// Wirkt sofort, weil Erweiterung und Desktop sonst im fokussierten Browserfenster beide ersetzen könnten.
     pub fn browser(&mut self, apps: Vec<String>) {
-        self.browser = apps;
+        if apps != self.browser {
+            self.browser = apps;
+            self.reset();
+            self.pruefen();
+        }
     }
 
     /// Nur für Tests: festes Datum statt heute
@@ -540,6 +548,16 @@ mod tests {
         e.browser(vec![]);
         e.fokus(Some("firefox"));
         assert_ne!(tippe(&mut e, "mfg ").last(), Some(&Durchlassen), "ohne Erweiterung ersetzt die Desktop-App auch im Browser");
+    }
+
+    #[test]
+    fn browserwechsel_wirkt_ohne_fokuswechsel() {
+        let mut e = engine(vec![b("mfg", "x", Ausloeser::Leertaste)]);
+        e.fokus(Some("Firefox"));
+        e.browser(vec!["firefox".into()]);
+        assert_eq!(tippe(&mut e, "mfg ").last(), Some(&Durchlassen), "Erweiterung übernimmt, während das Browserfenster den Fokus hat");
+        e.browser(vec![]);
+        assert_ne!(tippe(&mut e, "mfg ").last(), Some(&Durchlassen), "Desktop übernimmt, während das Browserfenster den Fokus hat");
     }
 
     #[test]

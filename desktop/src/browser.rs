@@ -1,8 +1,12 @@
 //! Abstimmung mit der tippkraft-Browser-Erweiterung: Ist sie in einem Browser auf diesem Rechner installiert,
 //! ersetzt in dessen Fenstern nur die Erweiterung, die Desktop-App hält sich dort heraus (sonst doppelter Text).
-//! Erkannt wird an den Profilordnern, die Erweiterung selbst bleibt unverändert.
+//! Erkannt wird an den Profilordnern. Meldet sich die Erweiterung über Native Messaging, gilt Desktop-Vorrang:
+//! Dann ersetzt in dieser Browserfamilie nur die Desktop-App, auch in Adresszeile und Browserseiten.
+use std::collections::HashMap;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// ID der Firefox-Erweiterung (browser/manifest.json, browser_specific_settings.gecko.id)
 const FIREFOX_ID: &str = "browser@tippkraft.com";
@@ -11,14 +15,27 @@ const FIREFOX_ID: &str = "browser@tippkraft.com";
 const FIREFOX_WURZELN: &[&str] = &[".mozilla/firefox", ".config/mozilla/firefox", "snap/firefox/common/.mozilla/firefox", ".var/app/org.mozilla.firefox/.mozilla/firefox", ".var/app/org.mozilla.firefox/config/mozilla/firefox"];
 const FIREFOX_APPS: &[&str] = &["firefox", "org.mozilla.firefox", "firefox-esr", "firefox-developer-edition", "firefox-nightly", "navigator"];
 
-/// Chromium-Familie: Konfigurationsordner (normal und Flatpak) und App-IDs der Fenster
-const CHROMIUM: &[(&[&str], &[&str])] = &[
-    (&[".config/google-chrome", ".config/google-chrome-beta", ".var/app/com.google.Chrome/config/google-chrome"], &["google-chrome", "google-chrome-beta", "com.google.chrome"]),
-    (&[".config/chromium", "snap/chromium/common/chromium", ".var/app/org.chromium.Chromium/config/chromium"], &["chromium", "chromium-browser", "org.chromium.chromium"]),
-    (&[".config/BraveSoftware/Brave-Browser", ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser"], &["brave-browser", "com.brave.browser"]),
-    (&[".config/microsoft-edge", ".var/app/com.microsoft.Edge/config/microsoft-edge"], &["microsoft-edge", "com.microsoft.edge"]),
-    (&[".config/vivaldi", ".var/app/com.vivaldi.Vivaldi/config/vivaldi"], &["vivaldi", "vivaldi-stable", "com.vivaldi.vivaldi"]),
+/// Chromium-Familie: Familie laut Erweiterung, Konfigurationsordner (normal und Flatpak) und App-IDs der Fenster.
+/// Chrome und Chromium melden sich gleich (gleicher User-Agent), deshalb teilen sie die Familie `chrome`.
+const CHROMIUM: &[(&str, &[&str], &[&str])] = &[
+    ("chrome", &[".config/google-chrome", ".config/google-chrome-beta", ".var/app/com.google.Chrome/config/google-chrome"], &["google-chrome", "google-chrome-beta", "com.google.chrome"]),
+    ("chrome", &[".config/chromium", "snap/chromium/common/chromium", ".var/app/org.chromium.Chromium/config/chromium"], &["chromium", "chromium-browser", "org.chromium.chromium"]),
+    ("brave", &[".config/BraveSoftware/Brave-Browser", ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser"], &["brave-browser", "com.brave.browser"]),
+    ("edge", &[".config/microsoft-edge", ".var/app/com.microsoft.Edge/config/microsoft-edge"], &["microsoft-edge", "com.microsoft.edge"]),
+    ("vivaldi", &[".config/vivaldi", ".var/app/com.vivaldi.Vivaldi/config/vivaldi"], &["vivaldi", "vivaldi-stable", "com.vivaldi.vivaldi"]),
 ];
+
+/// Browserfamilien, die die Erweiterung melden darf
+pub const FAMILIEN: &[&str] = &["firefox", "chrome", "brave", "vivaldi", "edge"];
+/// Name des Native-Messaging-Hosts, unter dem die Erweiterung die Desktop-App erreicht
+pub const HOST: &str = "com.tippkraft.desktop";
+/// Store-ID der Erweiterung im Chrome Web Store (auch Edge, Brave, Vivaldi installieren sie von dort)
+pub const CHROME_ID: &str = "jflffkpfmdgdjigachlmcjbmegopbpje";
+/// Ab dieser Meldungsdauer ersetzt der Desktop: Die Erweiterung hält sich ab der Zusage heraus, eine Lücke ist besser als doppelter Text.
+pub const VERZUG: Duration = Duration::from_secs(2);
+/// So lange gilt eine Meldung; die Erweiterung übernimmt nach Fehlern erst 5 s später wieder.
+pub const GUELTIG: Duration = Duration::from_secs(150);
+const MAX_NACHRICHT: usize = 256;
 
 fn unterordner(p: &Path) -> Vec<PathBuf> {
     fs::read_dir(p).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default()
@@ -68,12 +85,122 @@ pub fn mit_erweiterung(home: &Path) -> Vec<String> {
     if firefox_hat(home) {
         apps.extend(FIREFOX_APPS);
     }
-    for (wurzeln, ids) in CHROMIUM {
+    for (_, wurzeln, ids) in CHROMIUM {
         if chromium_hat(home, wurzeln) {
             apps.extend(*ids);
         }
     }
     apps.into_iter().map(String::from).collect()
+}
+
+/// Browserfamilie einer App-ID, `None` für Fenster, die keine bekannten Browser sind
+pub fn familie(app: &str) -> Option<&'static str> {
+    if FIREFOX_APPS.contains(&app) {
+        return Some("firefox");
+    }
+    CHROMIUM.iter().find(|(_, _, ids)| ids.contains(&app)).map(|(f, _, _)| *f)
+}
+
+/// Gültiger Familienname als feste Zeichenkette (für Protokoll und Meldungstabelle)
+pub fn familie_name(name: &str) -> Option<&'static str> {
+    FAMILIEN.iter().find(|f| **f == name).copied()
+}
+
+/// App-IDs, in denen der Desktop sich heraushält: alle Browser mit aktiver Erweiterung,
+/// außer Familien, deren letzte Meldung mindestens `VERZUG` und weniger als `GUELTIG` alt ist.
+/// Genau bei `GUELTIG` übernimmt eine Erweiterung, die seit ihrer Zusage nichts mehr gehört hat, schon wieder.
+pub fn nachgeben(aktiv: &[String], meldungen: &HashMap<&'static str, Instant>, jetzt: Instant) -> Vec<String> {
+    let vorrang = |app: &str| {
+        familie(app).and_then(|f| meldungen.get(f)).is_some_and(|m| {
+            let alter = jetzt.saturating_duration_since(*m);
+            (VERZUG..GUELTIG).contains(&alter)
+        })
+    };
+    aktiv.iter().filter(|a| !vorrang(a)).cloned().collect()
+}
+
+/// Meldung eintragen. Eine laufende Übernahme bleibt bestehen und gilt ab jetzt weitere `GUELTIG - VERZUG`;
+/// sonst beginnt der Verzug, und ein Auffrischen während des Verzugs verschiebt ihn nicht.
+pub fn melden(meldungen: &mut HashMap<&'static str, Instant>, familie: &'static str, jetzt: Instant) {
+    let neu = match meldungen.get(familie) {
+        Some(m) if jetzt.saturating_duration_since(*m) < GUELTIG => (*m).max(jetzt.checked_sub(VERZUG).unwrap_or(jetzt)),
+        _ => jetzt,
+    };
+    meldungen.insert(familie, neu);
+}
+
+/// Familie aus einer Anfrage der Erweiterung; nur genau `{"v":1,"browser":"<familie>"}` bis 256 Byte gilt.
+pub fn anfrage(nachricht: &[u8]) -> Option<&'static str> {
+    if nachricht.len() > MAX_NACHRICHT {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(nachricht).ok()?;
+    let o = v.as_object()?;
+    if o.len() != 2 || o.get("v")?.as_u64() != Some(1) {
+        return None;
+    }
+    familie_name(o.get("browser")?.as_str()?)
+}
+
+/// Antwort des Hosts. `dienst` fragt den laufenden Dienst (`browser-da <familie>`); nur `ja` ist eine Zusage.
+/// Ungültige Anfragen erreichen den Dienst nie, damit sie keine Meldung auslösen.
+pub fn host_antwort(nachricht: &[u8], dienst: impl FnOnce(&str) -> Option<String>) -> Vec<u8> {
+    let da = anfrage(nachricht).is_some_and(|f| dienst(&format!("browser-da {f}")).as_deref() == Some("ja"));
+    format!(r#"{{"v":1,"desktop":{da}}}"#).into_bytes()
+}
+
+/// Eine Native-Messaging-Runde: Länge (4 Byte, native Reihenfolge) und JSON lesen, Antwort im selben Format schreiben.
+pub fn host(ein: &mut impl Read, aus: &mut impl Write, dienst: impl FnOnce(&str) -> Option<String>) -> std::io::Result<()> {
+    let mut laenge = [0u8; 4];
+    ein.read_exact(&mut laenge)?;
+    let laenge = u32::from_ne_bytes(laenge) as usize;
+    let mut nachricht = vec![];
+    // zu lange Nachrichten nicht lesen, sondern mit einer Absage beantworten
+    if laenge <= MAX_NACHRICHT {
+        nachricht.resize(laenge, 0);
+        ein.read_exact(&mut nachricht)?;
+    } else {
+        nachricht.resize(MAX_NACHRICHT + 1, 0);
+    }
+    let antwort = host_antwort(&nachricht, dienst);
+    aus.write_all(&(antwort.len() as u32).to_ne_bytes())?;
+    aus.write_all(&antwort)?;
+    aus.flush()
+}
+
+/// Host-Manifeste (Ziel, Inhalt) für jeden vorhandenen Browser-Ordner; keine System- und keine Sandbox-Ordner,
+/// weil der Dienst als Nutzer schreibt und der Host aus Flatpak und Snap heraus nicht startbar wäre.
+pub fn manifeste(home: &Path, config: &Path, exe: &Path) -> Vec<(&'static str, PathBuf, String)> {
+    let inhalt = |schluessel: &str, wert: String| {
+        let mut m = serde_json::json!({"name": HOST, "description": "tippkraft desktop app", "path": exe, "type": "stdio"});
+        m[schluessel] = serde_json::json!([wert]);
+        serde_json::to_string_pretty(&m).unwrap_or_default() + "\n"
+    };
+    let firefox = inhalt("allowed_extensions", FIREFOX_ID.into());
+    let chrome = inhalt("allowed_origins", format!("chrome-extension://{CHROME_ID}/"));
+    let ziele = [
+        ("firefox", home.join(".mozilla"), "native-messaging-hosts", &firefox),
+        ("firefox", config.join("mozilla"), "native-messaging-hosts", &firefox),
+        ("chrome", config.join("google-chrome"), "NativeMessagingHosts", &chrome),
+        ("chromium", config.join("chromium"), "NativeMessagingHosts", &chrome),
+        ("brave", config.join("BraveSoftware/Brave-Browser"), "NativeMessagingHosts", &chrome),
+        ("vivaldi", config.join("vivaldi"), "NativeMessagingHosts", &chrome),
+        ("edge", config.join("microsoft-edge"), "NativeMessagingHosts", &chrome),
+    ];
+    ziele.into_iter().filter(|(_, ordner, _, _)| ordner.is_dir()).map(|(b, ordner, unter, i)| (b, ordner.join(unter).join(format!("{HOST}.json")), i.clone())).collect()
+}
+
+/// Manifeste schreiben, nur bei geändertem Inhalt; ein Fehler betrifft nur diesen Browser.
+pub fn manifeste_schreiben(home: &Path, config: &Path, exe: &Path) {
+    for (browser, ziel, inhalt) in manifeste(home, config, exe) {
+        if fs::read_to_string(&ziel).is_ok_and(|alt| alt == inhalt) {
+            continue;
+        }
+        let ok = ziel.parent().is_some_and(|o| fs::create_dir_all(o).is_ok()) && fs::write(&ziel, &inhalt).is_ok();
+        if !ok {
+            crate::protokoll!(Warnung, "nm_manifest_failed", browser = browser);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -143,5 +270,227 @@ mod tests {
         fs::write(&prefs, "kaputt").unwrap();
         fs::remove_file(ext.join("../extensions.json")).unwrap();
         assert!(mit_erweiterung(&h).is_empty());
+    }
+
+    fn firefox() -> Vec<String> {
+        FIREFOX_APPS.iter().map(|a| a.to_string()).collect()
+    }
+
+    fn sek(s: f64) -> Duration {
+        Duration::from_secs_f64(s)
+    }
+
+    #[test]
+    fn werte_wie_in_der_spec() {
+        assert_eq!((VERZUG, GUELTIG), (sek(2.0), sek(150.0)));
+    }
+
+    #[test]
+    fn nachgeben_an_den_grenzen() {
+        let t0 = Instant::now();
+        let m = HashMap::from([("firefox", t0)]);
+        let ersetzt = |alter: f64| nachgeben(&firefox(), &m, t0 + sek(alter)).is_empty();
+        assert!(!ersetzt(0.0) && !ersetzt(1.9), "erst 2 s nach der Meldung");
+        assert!(ersetzt(2.0) && ersetzt(149.9));
+        assert!(!ersetzt(150.0) && !ersetzt(150.1), "abgelaufene Meldung");
+        assert_eq!(nachgeben(&firefox(), &HashMap::new(), t0), firefox(), "nach Neustart ohne Meldung wie bisher heraushalten");
+    }
+
+    #[test]
+    fn nachgeben_pro_familie() {
+        let t0 = Instant::now();
+        let aktiv: Vec<String> = ["firefox", "google-chrome", "chromium", "brave-browser"].map(String::from).to_vec();
+        let m = HashMap::from([("chrome", t0)]);
+        assert_eq!(nachgeben(&aktiv, &m, t0 + sek(10.0)), ["firefox", "brave-browser"], "Chrome und Chromium teilen sich die Meldung");
+        let m = HashMap::from([("chrome", t0), ("firefox", t0 + sek(5.0))]);
+        assert_eq!(nachgeben(&aktiv, &m, t0 + sek(6.0)), ["firefox", "brave-browser"]);
+        assert_eq!(nachgeben(&aktiv, &m, t0 + sek(7.0)), ["brave-browser"]);
+        assert_eq!(nachgeben(&aktiv, &m, t0 + sek(151.0)), ["google-chrome", "chromium", "brave-browser"]);
+    }
+
+    #[test]
+    fn anfrage_nur_in_fester_form() {
+        assert_eq!(anfrage(br#"{"v":1,"browser":"firefox"}"#), Some("firefox"));
+        assert_eq!(anfrage(br#"{"browser":"edge","v":1}"#), Some("edge"));
+        for falsch in [
+            &br#"{"v":2,"browser":"firefox"}"#[..],
+            br#"{"v":"1","browser":"firefox"}"#,
+            br#"{"v":1,"browser":"opera"}"#,
+            br#"{"v":1}"#,
+            br#"{"v":1,"browser":"firefox","x":1}"#,
+            br#"[1]"#,
+            b"kein json",
+            b"",
+        ] {
+            assert_eq!(anfrage(falsch), None, "{}", String::from_utf8_lossy(falsch));
+        }
+        let lang = format!(r#"{{"v":1,"browser":"firefox","x":"{}"}}"#, "a".repeat(300));
+        assert_eq!(anfrage(lang.as_bytes()), None);
+    }
+
+    #[test]
+    fn antwort_enthaelt_nur_v_und_desktop() {
+        let anfrage = br#"{"v":1,"browser":"chrome"}"#;
+        for (dienst, erwartet) in [(Some("ja"), true), (Some("nein"), false), (None, false), (Some("unbekannter Befehl"), false), (Some(""), false)] {
+            let mut gefragt = None;
+            let a = host_antwort(anfrage, |b| {
+                gefragt = Some(b.to_string());
+                dienst.map(String::from)
+            });
+            assert_eq!(String::from_utf8(a).unwrap(), format!(r#"{{"v":1,"desktop":{erwartet}}}"#));
+            assert_eq!(gefragt.as_deref(), Some("browser-da chrome"));
+        }
+        let a = host_antwort(br#"{"v":1,"browser":"opera"}"#, |_| panic!("ungültige Anfrage darf den Dienst nicht erreichen"));
+        assert_eq!(a, br#"{"v":1,"desktop":false}"#);
+    }
+
+    fn gerahmt(n: &[u8]) -> Vec<u8> {
+        [&(n.len() as u32).to_ne_bytes()[..], n].concat()
+    }
+
+    #[test]
+    fn host_liest_und_schreibt_gerahmt() {
+        let mut aus = vec![];
+        host(&mut &gerahmt(br#"{"v":1,"browser":"firefox"}"#)[..], &mut aus, |_| Some("ja".into())).unwrap();
+        assert_eq!(aus, gerahmt(br#"{"v":1,"desktop":true}"#));
+        // angekündigte Länge über 256 Byte: Absage, ohne den Rest zu lesen und ohne den Dienst zu fragen
+        let mut aus = vec![];
+        host(&mut &(1000u32.to_ne_bytes())[..], &mut aus, |_| panic!("zu lang")).unwrap();
+        assert_eq!(aus, gerahmt(br#"{"v":1,"desktop":false}"#));
+        assert!(host(&mut &[1u8, 0][..], &mut vec![], |_| None).is_err(), "abgeschnittene Länge");
+    }
+
+    #[test]
+    fn manifeste_nur_fuer_vorhandene_browser() {
+        let h = heim("manifeste");
+        let config = h.join(".config");
+        fs::create_dir_all(h.join(".mozilla")).unwrap();
+        fs::create_dir_all(config.join("google-chrome")).unwrap();
+        let exe = Path::new("/usr/bin/tippkraft");
+        let m = manifeste(&h, &config, exe);
+        let ziele: Vec<_> = m.iter().map(|(b, p, _)| (*b, p.strip_prefix(&h).unwrap().to_path_buf())).collect();
+        assert_eq!(ziele, [("firefox", PathBuf::from(".mozilla/native-messaging-hosts/com.tippkraft.desktop.json")), ("chrome", PathBuf::from(".config/google-chrome/NativeMessagingHosts/com.tippkraft.desktop.json"))]);
+        assert_eq!(m[0].2, "{\n  \"allowed_extensions\": [\n    \"browser@tippkraft.com\"\n  ],\n  \"description\": \"tippkraft desktop app\",\n  \"name\": \"com.tippkraft.desktop\",\n  \"path\": \"/usr/bin/tippkraft\",\n  \"type\": \"stdio\"\n}\n");
+        assert_eq!(m[1].2, "{\n  \"allowed_origins\": [\n    \"chrome-extension://jflffkpfmdgdjigachlmcjbmegopbpje/\"\n  ],\n  \"description\": \"tippkraft desktop app\",\n  \"name\": \"com.tippkraft.desktop\",\n  \"path\": \"/usr/bin/tippkraft\",\n  \"type\": \"stdio\"\n}\n");
+        manifeste_schreiben(&h, &config, exe);
+        assert_eq!(fs::read_to_string(&m[1].1).unwrap(), m[1].2);
+        // nicht beschreibbarer Ordner: die anderen Browser bekommen ihr Manifest trotzdem
+        fs::remove_dir_all(config.join("google-chrome")).unwrap();
+        fs::write(config.join("google-chrome"), b"").unwrap();
+        fs::create_dir_all(config.join("vivaldi/NativeMessagingHosts")).unwrap();
+        manifeste_schreiben(&h, &config, exe);
+        assert!(config.join("vivaldi/NativeMessagingHosts/com.tippkraft.desktop.json").exists());
+    }
+
+    #[test]
+    fn auffrischen_ohne_luecke() {
+        let t0 = Instant::now();
+        let mut m = HashMap::new();
+        melden(&mut m, "firefox", t0);
+        melden(&mut m, "firefox", t0 + sek(1.0));
+        assert!(!nachgeben(&firefox(), &m, t0 + sek(1.9)).is_empty(), "Auffrischen im Verzug verlängert den Verzug nicht, verkürzt ihn aber auch nicht");
+        assert!(nachgeben(&firefox(), &m, t0 + sek(2.0)).is_empty());
+        melden(&mut m, "firefox", t0 + sek(61.0));
+        assert!(nachgeben(&firefox(), &m, t0 + sek(61.5)).is_empty(), "eine laufende Übernahme bleibt beim Auffrischen bestehen");
+        assert!(nachgeben(&firefox(), &m, t0 + sek(61.0 + 147.9)).is_empty());
+        assert!(!nachgeben(&firefox(), &m, t0 + sek(61.0 + 148.0)).is_empty(), "gültig bis 150 s nach der eingetragenen Zeit");
+        melden(&mut m, "firefox", t0 + sek(400.0));
+        assert!(!nachgeben(&firefox(), &m, t0 + sek(401.0)).is_empty(), "nach Ablauf gilt der Verzug wieder");
+    }
+
+    /// Modell der Erweiterung (Regel aus der Spec): heraushalten bis 150 s nach der Zusage, nach Fehlern bis 155 s.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    enum Antwort {
+        Keine,
+        Zusage,
+        Absage,
+        Fehler,
+    }
+
+    fn erweiterung_ersetzt(letzte: Antwort, zusage: Option<Instant>, jetzt: Instant) -> bool {
+        let alter = zusage.and_then(|z| jetzt.checked_duration_since(z));
+        let raus = match letzte {
+            Antwort::Zusage => alter.is_some_and(|a| a < sek(150.0)),
+            Antwort::Fehler => alter.is_some_and(|a| a < sek(155.0)),
+            _ => false,
+        };
+        !raus
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Ereignis {
+        Zusage,
+        Absage,
+        Fehler,
+        Zeitsprung,
+        Neustart,
+    }
+
+    #[derive(Clone)]
+    struct Zustand {
+        jetzt: Instant,
+        meldungen: HashMap<&'static str, Instant>,
+        letzte: Antwort,
+        zusage: Option<Instant>,
+    }
+
+    const SPRUNG: Duration = Duration::from_secs(61);
+
+    /// Prüft zwischen zwei Ereignissen an jedem Zeitpunkt, an dem sich etwas ändern kann.
+    fn keine_doppelung(z: &Zustand, folge: &[Ereignis]) {
+        let bis = z.jetzt + SPRUNG;
+        let mut punkte = vec![z.jetzt, bis];
+        for basis in z.meldungen.values().copied().chain(z.zusage) {
+            for grenze in [VERZUG, GUELTIG, sek(155.0)] {
+                let g = basis + grenze;
+                for p in [g - sek(0.001), g, g + sek(0.001)] {
+                    if p >= z.jetzt && p <= bis {
+                        punkte.push(p);
+                    }
+                }
+            }
+        }
+        let aktiv = ["firefox".to_string()];
+        for p in punkte {
+            let desktop = nachgeben(&aktiv, &z.meldungen, p).is_empty();
+            assert!(!(desktop && erweiterung_ersetzt(z.letzte, z.zusage, p)), "doppelt bei +{:?} nach {folge:?}", p - z.jetzt);
+        }
+    }
+
+    /// Folgen, die in denselben relativen Zustand führen, verhalten sich danach gleich; Zeiten über 300 s spielen keine Rolle mehr.
+    type Schluessel = (Option<u128>, Option<u128>, Antwort, usize);
+
+    fn alle_folgen(z: Zustand, folge: &mut Vec<Ereignis>, tiefe: usize, gesehen: &mut std::collections::HashSet<Schluessel>) {
+        let rel = |t: Option<&Instant>| t.map(|t| z.jetzt.duration_since(*t).as_millis().min(300_000));
+        if folge.len() == tiefe || !gesehen.insert((rel(z.meldungen.get("firefox")), rel(z.zusage.as_ref()), z.letzte, tiefe - folge.len())) {
+            return;
+        }
+        for e in [Ereignis::Zusage, Ereignis::Absage, Ereignis::Fehler, Ereignis::Zeitsprung, Ereignis::Neustart] {
+            let mut n = z.clone();
+            match e {
+                // der Dienst trägt die Meldung ein, bevor die Antwort die Erweiterung erreicht
+                Ereignis::Zusage => {
+                    melden(&mut n.meldungen, "firefox", n.jetzt);
+                    (n.letzte, n.zusage) = (Antwort::Zusage, Some(n.jetzt));
+                }
+                Ereignis::Absage => {
+                    n.meldungen.remove("firefox");
+                    n.letzte = Antwort::Absage;
+                }
+                Ereignis::Fehler => n.letzte = Antwort::Fehler,
+                Ereignis::Zeitsprung => n.jetzt += SPRUNG,
+                Ereignis::Neustart => n.meldungen.clear(),
+            }
+            folge.push(e);
+            keine_doppelung(&n, folge);
+            alle_folgen(n, folge, tiefe, gesehen);
+            folge.pop();
+        }
+    }
+
+    #[test]
+    fn nie_doppelt_ueber_alle_folgen_aus_zehn_schritten() {
+        let start = Zustand { jetzt: Instant::now() + sek(1000.0), meldungen: HashMap::new(), letzte: Antwort::Keine, zusage: None };
+        alle_folgen(start, &mut vec![], 10, &mut Default::default());
     }
 }
