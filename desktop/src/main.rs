@@ -38,12 +38,18 @@ enum Ereignis {
     Steuerung(String, Sender<String>),
     /// Popup geschlossen: Werte oder `None` bei Abbruch (F8)
     Tray(tippkraft::tray::TrayAktion),
+    /// Meldung der Browser-Erweiterung über den Host, mit Eingangszeit am Steuer-Socket
+    BrowserDa(String, Instant, Sender<String>),
     PopupFertig { werte: Option<std::collections::HashMap<String, String>>, loeschen: usize, inhalt: String, html: Option<String>, gross: bool, abbruch: Vec<Aktion>, auto: tippkraft::format::Automatisch },
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let pfade = Pfade::aus_umgebung();
+    if als_host(&args) {
+        native_host(&pfade.socket);
+        return;
+    }
     // Sprache aus dem gespeicherten Stand (Account), sonst Systemsprache (F15)
     i18n::setzen(Sprache::fuer(stand_laden(&pfade.stand).sprache.as_deref()));
     let ergebnis = match args.first().map(String::as_str) {
@@ -416,6 +422,25 @@ WantedBy=graphical-session.target
 ", pfad)
 }
 
+/// Chrome übergibt dem Host den Origin der Erweiterung, Firefox Manifestpfad und Add-on-ID; `native-host` ist für Tests.
+fn als_host(args: &[String]) -> bool {
+    args.first().is_some_and(|a| a == "native-host" || a.starts_with("chrome-extension://")) || args.get(1).is_some_and(|a| a == "browser@tippkraft.com")
+}
+
+fn native_host(socket: &std::path::Path) {
+    // Der Browser kann stdin offen halten, ohne etwas zu schicken.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(5));
+        std::process::exit(0);
+    });
+    let _ = tippkraft::browser::host(&mut std::io::stdin().lock(), &mut std::io::stdout().lock(), |befehl| steuerung::senden_binnen(socket, befehl, Duration::from_secs(1)));
+}
+
+fn manifeste_schreiben(home: &std::path::Path, exe: &std::path::Path) {
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".config"));
+    tippkraft::browser::manifeste_schreiben(home, &config, exe);
+}
+
 fn einrichten(args: &[String]) -> Result<(), String> {
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME nicht gesetzt")?);
     let quelle = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -445,6 +470,7 @@ fn einrichten(args: &[String]) -> Result<(), String> {
         std::fs::create_dir_all(autostart.parent().unwrap()).map_err(|e| e.to_string())?;
         std::fs::write(&autostart, "[Desktop Entry]\nType=Application\nName=tippkraft\nExec=systemctl --user start tippkraft.service\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n").map_err(|e| e.to_string())?;
     }
+    manifeste_schreiben(&home, &ziel);
     let starter = home.join(".local/share/applications/tippkraft-verbinden.desktop");
     std::fs::create_dir_all(starter.parent().unwrap()).map_err(|e| e.to_string())?;
     std::fs::write(&starter, format!("[Desktop Entry]\nType=Application\nName=Connect tippkraft\nName[de]=tippkraft verbinden\nComment=Connect the desktop app to your tippkraft account\nComment[de]=Desktop-App mit dem tippkraft-Konto verbinden\nExec={} connect\nIcon=input-keyboard\nTerminal=false\nCategories=Utility;\n", ziel.display())).map_err(|e| e.to_string())?;
@@ -674,7 +700,8 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
         let tx = tx.clone();
         std::thread::spawn(move || {
             for (befehl, antwort) in steuer_rx {
-                if tx.send(Ereignis::Steuerung(befehl, antwort)).is_err() {
+                let e = if befehl.starts_with("browser-da ") { Ereignis::BrowserDa(befehl, Instant::now(), antwort) } else { Ereignis::Steuerung(befehl, antwort) };
+                if tx.send(e).is_err() {
                     return;
                 }
             }
@@ -715,11 +742,21 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
     let start = stand_laden(&pfade.stand);
     i18n::setzen(Sprache::fuer(start.sprache.as_deref()));
     let mut engine = Engine::new(start);
-    // Browser-Erweiterung: in Browsern, in denen sie installiert ist, ersetzt nur sie (einmal pro Minute neu prüfen)
+    // Browser-Erweiterung: in Browsern, in denen sie aktiv ist, ersetzt nur sie (einmal pro Minute neu prüfen),
+    // außer sie hat sich über Native Messaging gemeldet (Desktop-Vorrang).
     let heim = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let mut browser_alt = tippkraft::browser::mit_erweiterung(&heim);
-    engine.browser(browser_alt.clone());
+    let mut browser_aktiv = tippkraft::browser::mit_erweiterung(&heim);
+    let mut browser_meldungen: std::collections::HashMap<&'static str, tippkraft::browser::Zeit> = Default::default();
+    let mut nachgegeben = browser_aktiv.clone();
+    engine.browser(nachgegeben.clone());
     let mut browser_pruefung = Instant::now();
+    // Tests mit --device laufen mit dem echten HOME und sollen dort keine Manifeste hinterlassen.
+    if o.geraete.is_empty() {
+        match std::env::current_exe() {
+            Ok(exe) => manifeste_schreiben(&heim, &exe),
+            Err(_) => protokoll!(Warnung, "nm_manifest_failed", browser = "all"),
+        }
+    }
     let mut stand_zeit = std::fs::metadata(&pfade.stand).and_then(|m| m.modified()).ok();
 
     // Geräte: mit --geraet nur diese (Tests), sonst alle Tastaturen übernehmen und Zeiger nur lesen
@@ -875,11 +912,7 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
         }
         if browser_pruefung.elapsed() > Duration::from_secs(60) {
             browser_pruefung = Instant::now();
-            let neu = tippkraft::browser::mit_erweiterung(&heim);
-            if neu != browser_alt {
-                engine.browser(neu.clone());
-                browser_alt = neu;
-            }
+            browser_aktiv = tippkraft::browser::mit_erweiterung(&heim);
         }
         if letzte_pruefung.elapsed() > Duration::from_secs(1) {
             letzte_pruefung = Instant::now();
@@ -901,7 +934,20 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
             }
         }
 
-        let ereignis = match rx.recv_timeout(Duration::from_millis(200)) {
+        let ereignis = rx.recv_timeout(Duration::from_millis(200));
+        // erst nach dem Empfang, damit jede Taste nach dem Stand zu ihrem Zeitpunkt entschieden wird
+        let neu = tippkraft::browser::nachgeben(&browser_aktiv, &browser_meldungen, tippkraft::browser::jetzt());
+        if neu != nachgegeben {
+            for f in tippkraft::browser::FAMILIEN {
+                let in_familie = |l: &[String]| l.iter().any(|a| tippkraft::browser::familie(a) == Some(*f));
+                if in_familie(&neu) != in_familie(&nachgegeben) {
+                    protokoll!(Info, "browser_handover", browser = *f, to = if in_familie(&neu) { "extension" } else { "desktop" });
+                }
+            }
+            engine.browser(neu.clone());
+            nachgegeben = neu;
+        }
+        let ereignis = match ereignis {
             Ok(e) => e,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return Err("Alle Eingabegeräte sind weg".into()),
@@ -930,6 +976,20 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                 update = s.desktop_version.clone().filter(|v| tippkraft::format::neuer(v, env!("CARGO_PKG_VERSION")));
                 engine.stand(s);
                 stand_zeit = std::fs::metadata(&pfade.stand).and_then(|m| m.modified()).ok();
+                continue;
+            }
+            Ereignis::BrowserDa(befehl, eingang, antwort) => {
+                let familie = befehl.strip_prefix("browser-da ").and_then(tippkraft::browser::familie_name);
+                // Der Host wartet nur 1 s; eine spätere Zusage käme nie an, die Erweiterung ersetzt dann selbst.
+                let da = verbindung == Verbindung::Verbunden && stand_zeit.is_some() && eingang.elapsed() < Duration::from_millis(900);
+                if let Some(f) = familie {
+                    if da {
+                        tippkraft::browser::melden(&mut browser_meldungen, f, tippkraft::browser::jetzt());
+                    } else {
+                        browser_meldungen.remove(f);
+                    }
+                }
+                let _ = antwort.send(if da && familie.is_some() { "ja" } else { "nein" }.into());
                 continue;
             }
             Ereignis::Steuerung(befehl, antwort) => {
