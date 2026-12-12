@@ -24,10 +24,30 @@ fn unterordner(p: &Path) -> Vec<PathBuf> {
     fs::read_dir(p).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default()
 }
 
+fn json(p: &Path) -> Option<serde_json::Value> {
+    serde_json::from_str(&fs::read_to_string(p).ok()?).ok()
+}
+
+/// Nur eine aktive Erweiterung zählt; ist sie bloß installiert und abgeschaltet, ersetzt sonst niemand.
+/// Unlesbare Angaben zählen als nicht vorhanden: lieber doppelt ersetzt als gar nicht.
 fn firefox_hat(home: &Path) -> bool {
     FIREFOX_WURZELN.iter().flat_map(|w| unterordner(&home.join(w))).any(|profil| {
-        let ext = profil.join("extensions");
-        ext.join(format!("{FIREFOX_ID}.xpi")).exists() || ext.join(FIREFOX_ID).is_dir()
+        json(&profil.join("extensions.json")).is_some_and(|d| {
+            d["addons"].as_array().is_some_and(|a| a.iter().any(|x| x["id"] == FIREFOX_ID && x["active"] == true))
+        })
+    })
+}
+
+/// Chromium führt den Zustand unter extensions.settings.<id>, maßgeblich in Secure Preferences, sonst in Preferences.
+fn chromium_aktiv(profil: &Path, id: &str) -> bool {
+    let eintrag = ["Secure Preferences", "Preferences"].iter().filter_map(|f| json(&profil.join(f))).find_map(|d| {
+        let e = d["extensions"]["settings"][id].clone();
+        e.is_object().then_some(e)
+    });
+    eintrag.is_some_and(|e| {
+        !(e["state"] == 0
+            || e["disable_reasons"].as_u64().is_some_and(|n| n != 0)
+            || e["disable_reasons"].as_array().is_some_and(|a| !a.is_empty()))
     })
 }
 
@@ -35,8 +55,9 @@ fn firefox_hat(home: &Path) -> bool {
 /// Die Store-ID kennen wir vorab nicht, deshalb erkennen wir tippkraft an der Adresse im Manifest.
 fn chromium_hat(home: &Path, wurzeln: &[&str]) -> bool {
     wurzeln.iter().flat_map(|w| unterordner(&home.join(w))).any(|profil| {
-        unterordner(&profil.join("Extensions")).iter().flat_map(|id| unterordner(id)).any(|version| {
-            fs::read_to_string(version.join("manifest.json")).is_ok_and(|m| m.contains("https://tippkraft.com"))
+        unterordner(&profil.join("Extensions")).iter().any(|id| {
+            let tippkraft = unterordner(id).iter().any(|v| fs::read_to_string(v.join("manifest.json")).is_ok_and(|m| m.contains("https://tippkraft.com")));
+            tippkraft && id.file_name().and_then(|n| n.to_str()).is_some_and(|n| chromium_aktiv(&profil, n))
         })
     })
 }
@@ -81,6 +102,7 @@ mod tests {
         let ext = h.join("snap/firefox/common/.mozilla/firefox/q1.default-release/extensions");
         fs::create_dir_all(&ext).unwrap();
         fs::write(ext.join("browser@tippkraft.com.xpi"), b"").unwrap();
+        fs::write(ext.join("../extensions.json"), r#"{"addons":[{"id":"browser@tippkraft.com","active":true}]}"#).unwrap();
         let a = mit_erweiterung(&h);
         assert!(a.contains(&"firefox".to_string()) && a.contains(&"org.mozilla.firefox".to_string()));
         assert!(!a.contains(&"google-chrome".to_string()));
@@ -92,8 +114,34 @@ mod tests {
         let v = h.join(".config/google-chrome/Profile 1/Extensions/abcdefghijklmnopabcdefghijklmnop/0.1.1_0");
         fs::create_dir_all(&v).unwrap();
         fs::write(v.join("manifest.json"), r#"{"homepage_url":"https://tippkraft.com/help/browser-extension.html"}"#).unwrap();
+        fs::write(h.join(".config/google-chrome/Profile 1/Secure Preferences"), r#"{"extensions":{"settings":{"abcdefghijklmnopabcdefghijklmnop":{"state":1}}}}"#).unwrap();
         let a = mit_erweiterung(&h);
         assert!(a.contains(&"google-chrome".to_string()));
         assert!(!a.contains(&"firefox".to_string()) && !a.contains(&"chromium".to_string()));
+    }
+
+    #[test]
+    fn abgeschaltete_erweiterung_zaehlt_nicht() {
+        let h = heim("aus");
+        let ext = h.join(".config/mozilla/firefox/p.default-release/extensions");
+        fs::create_dir_all(&ext).unwrap();
+        fs::write(ext.join("browser@tippkraft.com.xpi"), b"").unwrap();
+        fs::write(ext.join("../extensions.json"), r#"{"addons":[{"id":"browser@tippkraft.com","active":false,"userDisabled":true}]}"#).unwrap();
+        let v = h.join(".config/chromium/Default/Extensions/abcdefghijklmnopabcdefghijklmnop/0.1.3_0");
+        fs::create_dir_all(&v).unwrap();
+        fs::write(v.join("manifest.json"), r#"{"homepage_url":"https://tippkraft.com/"}"#).unwrap();
+        let prefs = h.join(".config/chromium/Default/Preferences");
+        fs::write(&prefs, r#"{"extensions":{"settings":{"abcdefghijklmnopabcdefghijklmnop":{"disable_reasons":[1]}}}}"#).unwrap();
+        assert!(mit_erweiterung(&h).is_empty());
+        // Secure Preferences geht vor: dort aus, in Preferences veraltet an
+        let sicher = h.join(".config/chromium/Default/Secure Preferences");
+        fs::write(&sicher, r#"{"extensions":{"settings":{"abcdefghijklmnopabcdefghijklmnop":{"disable_reasons":1}}}}"#).unwrap();
+        fs::write(&prefs, r#"{"extensions":{"settings":{"abcdefghijklmnopabcdefghijklmnop":{"state":1}}}}"#).unwrap();
+        assert!(mit_erweiterung(&h).is_empty());
+        fs::remove_file(&sicher).unwrap();
+        // ohne lesbaren Zustand: ebenfalls nicht vorhanden
+        fs::write(&prefs, "kaputt").unwrap();
+        fs::remove_file(ext.join("../extensions.json")).unwrap();
+        assert!(mit_erweiterung(&h).is_empty());
     }
 }
