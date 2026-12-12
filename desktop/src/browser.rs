@@ -38,14 +38,16 @@ fn firefox_hat(home: &Path) -> bool {
     })
 }
 
-/// Chromium führt den Zustand in Preferences bzw. Secure Preferences unter extensions.settings.<id>.
+/// Chromium führt den Zustand unter extensions.settings.<id>, maßgeblich in Secure Preferences, sonst in Preferences.
 fn chromium_aktiv(profil: &Path, id: &str) -> bool {
-    ["Secure Preferences", "Preferences"].iter().filter_map(|f| json(&profil.join(f))).any(|d| {
-        let e = &d["extensions"]["settings"][id];
-        let abgeschaltet = e["state"] == 0
+    let eintrag = ["Secure Preferences", "Preferences"].iter().filter_map(|f| json(&profil.join(f))).find_map(|d| {
+        let e = d["extensions"]["settings"][id].clone();
+        e.is_object().then_some(e)
+    });
+    eintrag.is_some_and(|e| {
+        !(e["state"] == 0
             || e["disable_reasons"].as_u64().is_some_and(|n| n != 0)
-            || e["disable_reasons"].as_array().is_some_and(|a| !a.is_empty());
-        e.is_object() && !abgeschaltet
+            || e["disable_reasons"].as_array().is_some_and(|a| !a.is_empty()))
     })
 }
 
@@ -131,6 +133,12 @@ mod tests {
         let prefs = h.join(".config/chromium/Default/Preferences");
         fs::write(&prefs, r#"{"extensions":{"settings":{"abcdefghijklmnopabcdefghijklmnop":{"disable_reasons":[1]}}}}"#).unwrap();
         assert!(mit_erweiterung(&h).is_empty());
+        // Secure Preferences geht vor: dort aus, in Preferences veraltet an
+        let sicher = h.join(".config/chromium/Default/Secure Preferences");
+        fs::write(&sicher, r#"{"extensions":{"settings":{"abcdefghijklmnopabcdefghijklmnop":{"disable_reasons":1}}}}"#).unwrap();
+        fs::write(&prefs, r#"{"extensions":{"settings":{"abcdefghijklmnopabcdefghijklmnop":{"state":1}}}}"#).unwrap();
+        assert!(mit_erweiterung(&h).is_empty());
+        fs::remove_file(&sicher).unwrap();
         // ohne lesbaren Zustand: ebenfalls nicht vorhanden
         fs::write(&prefs, "kaputt").unwrap();
         fs::remove_file(ext.join("../extensions.json")).unwrap();
