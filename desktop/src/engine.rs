@@ -110,7 +110,7 @@ impl Engine {
     }
 
     fn pruefen(&mut self) {
-        self.ausgeschlossen = self.app.as_ref().is_some_and(|a| *a == POPUP_APP_ID || *a == UEBERSICHT_APP_ID || self.ausschluesse.contains(a) || self.browser.contains(a));
+        self.ausgeschlossen = self.app.as_ref().is_some_and(|a| *a == POPUP_APP_ID || *a == UEBERSICHT_APP_ID || self.ausschluesse.iter().any(|e| app_passt(e, a)) || self.browser.contains(a));
     }
 
     /// Browser, in denen die Erweiterung ersetzt (App-IDs klein geschrieben).
@@ -399,9 +399,108 @@ fn gross_anfang(s: &str) -> bool {
     erster.is_uppercase() && !(buchstaben.len() > 1 && buchstaben.iter().all(|c| c.is_uppercase()))
 }
 
+// ponytail: Füllwortliste fest, ergänzen, wenn eine Meldung eine weitere braucht.
+const FUELLWOERTER: [&str; 3] = ["desktop", "app", "client"];
+
+/// App-Name einer Reverse-DNS-Kennung (mindestens drei nicht leere Teile): letzter Teil, bei einem Füllwort der davor.
+fn app_name(id: &str) -> Option<&str> {
+    let t: Vec<&str> = id.split('.').collect();
+    if t.len() < 3 || t.iter().any(|x| x.is_empty()) {
+        return None;
+    }
+    let letzter = t[t.len() - 1];
+    Some(if FUELLWOERTER.contains(&letzter) { t[t.len() - 2] } else { letzter })
+}
+
+/// Kennungen mit mindestens drei Teilen sind Reverse-DNS; deren App-Name passt auch auf eine kurze Kennung.
+/// Zwei verschiedene Kennungen mit Punkt passen nie, so bleiben Domains der Browser-Erweiterung harmlos.
+pub fn app_passt(eintrag: &str, app_id: &str) -> bool {
+    let (e, a) = (eintrag.to_lowercase(), app_id.to_lowercase());
+    if e == a {
+        return true;
+    }
+    let (kurz, lang) = match (e.contains('.'), a.contains('.')) {
+        (false, true) => (&e, &a),
+        (true, false) => (&a, &e),
+        _ => return false,
+    };
+    !FUELLWOERTER.contains(&kurz.as_str()) && app_name(lang) == Some(kurz.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_passt_heikle_paare() {
+        for (eintrag, id, erwartet) in [
+            ("org.keepassxc.keepassxc", "org.keepassxc.KeePassXC", true),
+            ("KeePassXC", "org.keepassxc.KeePassXC", true),
+            ("org.keepassxc.KeePassXC", "KeePassXC", true),
+            ("bitwarden", "com.bitwarden.desktop", true),
+            ("desktop", "com.bitwarden.desktop", false),
+            ("app", "com.example.app", false),
+            ("client", "org.foo.client", false),
+            ("com.bitwarden.desktop", "Bitwarden", true),
+            ("1password", "com.onepassword.OnePassword", false),
+            ("1password", "1Password", true),
+            ("org.gnome.Terminal", "org.kde.Terminal", false),
+            ("example.com", "com", false),
+            ("example.com", "example", false),
+            ("example", "com.example.Foo", false),
+            ("foo.", "foo", false),
+            ("a..b", "b", false),
+            ("desktop", "desktop", true),
+        ] {
+            assert_eq!(app_passt(eintrag, id), erwartet, "{eintrag} gegen {id}");
+        }
+    }
+
+    #[test]
+    fn app_passt_eigenschaften() {
+        const START: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut s = START;
+        let mut zufall = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let teile = ["org", "com", "kde", "Foo", "keepassxc", "KeePassXC", "x1", "desktop", "app", "client", ""];
+        let kennung = |z: &mut dyn FnMut() -> u64| (0..1 + z() % 4).map(|_| teile[(z() % teile.len() as u64) as usize]).collect::<Vec<_>>().join(".");
+        let wechsel = |t: &str, z: &mut dyn FnMut() -> u64| t.chars().map(|c| if z().is_multiple_of(2) { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect::<String>();
+        for lauf in 0..10_000 {
+            let a = kennung(&mut zufall);
+            let b = kennung(&mut zufall);
+            let ctx = format!("Startwert {START:#x}, Lauf {lauf}: {a:?} / {b:?}");
+            assert!(app_passt(&a, &a), "(a) {ctx}");
+            assert_eq!(app_passt(&wechsel(&a, &mut zufall), &wechsel(&b, &mut zufall)), app_passt(&a, &b), "(b) {ctx}");
+            assert_eq!(app_passt(&a, &b), app_passt(&b, &a), "(c) {ctx}");
+            if a.contains('.') && b.contains('.') && !a.eq_ignore_ascii_case(&b) {
+                assert!(!app_passt(&a, &b), "(d) {ctx}");
+            }
+            for f in ["desktop", "app", "client"] {
+                if b.split('.').count() >= 3 {
+                    assert!(!app_passt(f, &b), "(e) {f} gegen {ctx}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ausschluss_tolerant_eigenfenster_und_browser_exakt() {
+        let mut e = Engine::new(Stand { sprache: None, desktop_version: None, version: 1, bausteine: vec![b("mfg", "x", Ausloeser::Leertaste)], ausschluesse: vec!["KeePassXC".into()] });
+        e.fokus(Some("org.keepassxc.KeePassXC"));
+        assert_eq!(tippe(&mut e, "mfg ").last(), Some(&Durchlassen), "kurzer Eintrag greift auf die lange Kennung");
+        let mut e = Engine::new(Stand { sprache: None, desktop_version: None, version: 1, bausteine: vec![b("mfg", "x", Ausloeser::Leertaste)], ausschluesse: vec![] });
+        for eigen in [POPUP_APP_ID, UEBERSICHT_APP_ID] {
+            e.fokus(Some(eigen));
+            assert_eq!(tippe(&mut e, "mfg ").last(), Some(&Durchlassen), "{eigen} bleibt ausgeschlossen");
+        }
+        e.browser(vec!["firefox".into()]);
+        e.fokus(Some("org.mozilla.firefox"));
+        assert_ne!(tippe(&mut e, "mfg ").last(), Some(&Durchlassen), "Browserliste bleibt exakt");
+    }
     use crate::format::{Aktion, Ausloeser, Baustein, Stand, Taste};
 
     fn b(kuerzel: &str, inhalt: &str, ausloeser: Ausloeser) -> Baustein {
