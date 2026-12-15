@@ -304,8 +304,8 @@ mod tests {
         assert_eq!(labels(&mit(Some("x"), Sprache::En))[i + 1].0, "Exclude app: x…");
         let lang = "a".repeat(41);
         assert_eq!(labels(&mit(Some(&lang), Sprache::De))[i + 1].0, format!("App ausschließen: {}……", "a".repeat(40)));
-        assert_eq!(labels(&mit(None, Sprache::De))[i + 1], ("App ausschließen (erst in die App klicken)".into(), false));
-        assert_eq!(labels(&mit(None, Sprache::En))[i + 1].0, "Exclude app (click into the app first)");
+        assert_eq!(labels(&mit(None, Sprache::De))[i + 1], ("App ausschließen: erst in die App klicken".into(), false));
+        assert_eq!(labels(&mit(None, Sprache::En))[i + 1].0, "Exclude app: click into the app first");
     }
 
     #[test]
