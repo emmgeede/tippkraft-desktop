@@ -16,6 +16,25 @@ pub struct TrayZustand {
     pub konten: Vec<(String, bool)>,
     /// #263: Häkchen „Abfragen vorbelegen“
     pub vorbelegen: bool,
+    /// Kennung des zuletzt fokussierten fremden Fensters, für „App ausschließen“
+    pub letzte_app: Option<String>,
+}
+
+/// Leisten und Eigenfenster werden beim Klick ins Tray fokussiert und dürfen die zuletzt benutzte App nicht verdrängen.
+const NICHT_FREMD: [&str; 6] = [crate::engine::POPUP_APP_ID, crate::engine::UEBERSICHT_APP_ID, "plasmashell", "org.kde.plasmashell", "xfce4-panel", "gnome-shell"];
+
+pub fn fremde_app(app: &str) -> bool {
+    !NICHT_FREMD.iter().any(|n| n.eq_ignore_ascii_case(app))
+}
+
+/// Seite der Ausschlussliste im Webtool, Kennung vorausgefüllt
+pub fn ausschliessen_url(server: &str, app: &str) -> String {
+    let kodiert: String = app.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    format!("{}/app/settings/devices?app={kodiert}#ausschluss", server.trim_end_matches('/'))
+}
+
+fn gekuerzt(id: &str) -> String {
+    if id.chars().count() > 40 { id.chars().take(40).chain(['…']).collect() } else { id.into() }
 }
 
 fn verbindung_kurz(s: Sprache, v: Verbindung) -> &'static str {
@@ -113,6 +132,7 @@ pub enum TrayAktion {
     ProtokollSpeichern,
     /// #263: Vorbelegen der Abfragen an/aus
     Vorbelegen,
+    AppAusschliessen,
 }
 
 pub struct Tray {
@@ -182,6 +202,10 @@ impl ksni::Tray for Tray {
             eintrag(text(s, if self.zustand.pausiert { T::TrayFortsetzen } else { T::TrayPausieren }), TrayAktion::Pause),
             eintrag(text(s, T::TrayUebersicht), TrayAktion::Uebersicht),
             eintrag(text(s, T::TrayWebtool), TrayAktion::Webtool),
+            match &self.zustand.letzte_app {
+                Some(id) => eintrag(&f(s, T::TrayAusschliessen, &[&gekuerzt(id)]), TrayAktion::AppAusschliessen),
+                None => StandardItem { label: text(s, T::TrayAusschliessenAus).into(), enabled: false, ..Default::default() }.into(),
+            },
             eintrag(text(s, T::TrayNeuVerbinden), TrayAktion::Verbinden),
         ])
         .chain(self.konto_menue())
@@ -206,7 +230,7 @@ mod tests {
     use super::*;
 
     fn z(pausiert: bool, verbindung: Verbindung) -> TrayZustand {
-        TrayZustand { pausiert, verbindung, anzahl: 3, server: "http://localhost:4321".into(), sprache: Sprache::De, update: None, konten: Vec::new(), vorbelegen: true }
+        TrayZustand { pausiert, verbindung, anzahl: 3, server: "http://localhost:4321".into(), sprache: Sprache::De, update: None, konten: Vec::new(), vorbelegen: true, letzte_app: None }
     }
 
     /// ARGB eines Pixels
@@ -264,5 +288,37 @@ mod tests {
         let t = Tray { zustand: z(false, Verbindung::Verbunden), senden: Box::new(|_| {}) };
         let labels: Vec<String> = t.menu().iter().map(|m| match m { ksni::MenuItem::Standard(s) => s.label.clone(), ksni::MenuItem::Separator => "---".into(), _ => "?".into() }).collect();
         assert_eq!(labels[labels.len() - 3..], ["Protokoll für den Support speichern…", "---", "Beenden"]);
+    }
+
+    fn labels(t: &Tray) -> Vec<(String, bool)> {
+        use ksni::Tray as _;
+        t.menu().iter().filter_map(|m| match m { ksni::MenuItem::Standard(s) => Some((s.label.clone(), s.enabled)), _ => None }).collect()
+    }
+
+    #[test]
+    fn app_ausschliessen_menue() {
+        let mit = |app: Option<&str>, sprache| Tray { zustand: TrayZustand { letzte_app: app.map(Into::into), sprache, ..z(false, Verbindung::Verbunden) }, senden: Box::new(|_| {}) };
+        let l = labels(&mit(Some("org.keepassxc.KeePassXC"), Sprache::De));
+        let i = l.iter().position(|(x, _)| x == "Webtool öffnen").unwrap();
+        assert_eq!(l[i + 1], ("App ausschließen: org.keepassxc.KeePassXC…".into(), true));
+        assert_eq!(labels(&mit(Some("x"), Sprache::En))[i + 1].0, "Exclude app: x…");
+        let lang = "a".repeat(41);
+        assert_eq!(labels(&mit(Some(&lang), Sprache::De))[i + 1].0, format!("App ausschließen: {}……", "a".repeat(40)));
+        assert_eq!(labels(&mit(None, Sprache::De))[i + 1], ("App ausschließen (erst in die App klicken)".into(), false));
+        assert_eq!(labels(&mit(None, Sprache::En))[i + 1].0, "Exclude app (click into the app first)");
+    }
+
+    #[test]
+    fn app_ausschliessen_url_kodiert() {
+        assert_eq!(ausschliessen_url("https://tippkraft.com/", "com.onepassword.OnePassword"), "https://tippkraft.com/app/settings/devices?app=com.onepassword.OnePassword#ausschluss");
+        assert_eq!(ausschliessen_url("http://x", "a b&c#ä"), "http://x/app/settings/devices?app=a%20b%26c%23%C3%A4#ausschluss");
+    }
+
+    #[test]
+    fn eigene_fenster_und_leisten_sind_nicht_fremd() {
+        for n in ["tippkraft-popup", "TIPPKRAFT-UEBERSICHT", "plasmashell", "org.kde.plasmashell", "xfce4-panel", "gnome-shell"] {
+            assert!(!fremde_app(n), "{n}");
+        }
+        assert!(fremde_app("org.keepassxc.KeePassXC"));
     }
 }
