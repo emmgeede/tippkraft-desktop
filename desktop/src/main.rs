@@ -826,7 +826,7 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
         use ksni::blocking::TrayMethods;
         let tx = tx.clone();
         let t = tippkraft::tray::Tray {
-            zustand: tippkraft::tray::TrayZustand { pausiert: false, verbindung: Verbindung::NichtAngemeldet, anzahl: engine.anzahl(), server: String::new(), sprache: i18n::aktuell(), update: None, konten: Vec::new(), vorbelegen: einstellungen.abfragen_vorbelegen },
+            zustand: tippkraft::tray::TrayZustand { pausiert: false, verbindung: Verbindung::NichtAngemeldet, anzahl: engine.anzahl(), server: String::new(), sprache: i18n::aktuell(), update: None, konten: Vec::new(), vorbelegen: einstellungen.abfragen_vorbelegen, letzte_app: None },
             senden: Box::new(move |a| drop(tx.send(Ereignis::Tray(a)))),
         };
         // Dienst startet oft vor der DMS-Leiste: dann warten, bis der Watcher da ist, statt aufzugeben
@@ -866,6 +866,7 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
     let mut letzte_pruefung = Instant::now();
     let mut verbindung = Verbindung::NichtAngemeldet;
     let mut update: Option<String> = None; // F21: neuere Version laut Server
+    let mut letzte_app: Option<String> = None;
     let mut pausiert = false;
     let mut greifen_ausstehend = false;
 
@@ -904,6 +905,7 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                     k.iter().enumerate().map(|(i, z)| (z.name(), a == Some(i))).collect()
                 },
                 vorbelegen: einstellungen.abfragen_vorbelegen,
+                letzte_app: letzte_app.clone(),
             };
             if tray_zustand.as_ref() != Some(&z) {
                 t.update(|t| t.zustand = z.clone());
@@ -961,6 +963,9 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                 protokoll!(Info, "focus", app = Wert::app(app.as_deref()));
                 tippkraft::uinput::STRG_V.store(tippkraft::uinput::strg_v_fuer(app.as_deref()), std::sync::atomic::Ordering::Relaxed);
                 engine.fokus(app.as_deref());
+                if let Some(a) = app.as_deref().filter(|a| tippkraft::tray::fremde_app(a)) {
+                    letzte_app = Some(a.to_string());
+                }
                 continue;
             }
             Ereignis::Sync(sync::Meldung::Verbindung(v)) => {
@@ -1041,6 +1046,13 @@ fn run(args: &[String], mut pfade: Pfade) -> Result<(), String> {
                         let url = Zugang::laden(&pfade.zugang).map(|z| z.server).unwrap_or_else(|| sync::STANDARD_SERVER.into());
                         let browser = std::env::var("TIPPKRAFT_BROWSER").unwrap_or_else(|_| "xdg-open".into());
                         let _ = std::process::Command::new(browser).arg(url).spawn();
+                    }
+                    TrayAktion::AppAusschliessen => {
+                        if let Some(a) = &letzte_app {
+                            let server = Zugang::laden(&pfade.zugang).map(|z| z.server).unwrap_or_else(|| sync::STANDARD_SERVER.into());
+                            let browser = std::env::var("TIPPKRAFT_BROWSER").unwrap_or_else(|_| "xdg-open".into());
+                            let _ = std::process::Command::new(browser).arg(tippkraft::tray::ausschliessen_url(&server, a)).spawn();
+                        }
                     }
                     TrayAktion::Update => {
                         let browser = std::env::var("TIPPKRAFT_BROWSER").unwrap_or_else(|_| "xdg-open".into());
